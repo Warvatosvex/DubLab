@@ -1,0 +1,1 @@
+{"appId":"app.dublab.studio","appName":"DubLab","webDir":"www","server":{"androidScheme":"http","hostname":"localhost","cleartext":true},"android":{"backgroundColor":"#15171c"},"plugins":{"CapacitorHttp":{"enabled":false}}}

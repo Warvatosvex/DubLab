@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">DubLab</string>
+    <string name="title_activity_main">DubLab</string>
+    <string name="package_name">app.dublab.studio</string>
+    <string name="custom_url_scheme">app.dublab.studio</string>
+</resources>
