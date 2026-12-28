@@ -46,7 +46,7 @@ export class Peaks {
   }
 }
 
-/** Разметка по паузам: офлайн-замена распознаванию, только таймкоды без текста. */
+/** Разметка по паузам: запасной путь, если распознавание не сработало. Только таймкоды. */
 export function splitByPauses(base) {
   const n = base.length, w = 8, env = new Float32Array(n);
   let sum = 0;

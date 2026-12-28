@@ -16,7 +16,7 @@ export function saveProject(p) {
   const json = JSON.stringify(p);
   const row = {
     id: p.id, name: p.name, duration: p.duration, updated: p.updated, lines: p.segs.length,
-    dubbed: p.segs.filter(s => s.dub && s.take).length, names: p.characters.map(c => [c.name, c.color]).slice(0, 6), job: !!p.job,
+    dubbed: p.segs.filter(s => s.dub && s.take).length, names: p.characters.map(c => [c.name, c.color]).slice(0, 6), run: p.an?.status === 'run',
   };
   return chain = chain.catch(() => {}).then(async () => {
     await P.write(`${dir(p.id)}/project.json`, json);
@@ -37,7 +37,7 @@ export async function deleteProject(id) {
 export function newProject(id, name, duration) {
   return {
     v: 1, id, name, duration, created: Date.now(), characters: [], segs: [], sfx: [],
-    stems: false, job: null,
+    stems: false, an: null, // an — состояние разбора на устройстве
     mix: { bg: 1, voice: 1, duck: 0.15 }, // фон, моя озвучка, приглушение оригинала без разделения
   };
 }
@@ -52,12 +52,12 @@ export function addCharacter(p, name, how = '') {
   return c;
 }
 
-/** Заменить реплики. list: [{t0,t1,text,name,how,box}] */
+/** Заменить реплики. list: [{t0,t1,text,name,how}] */
 export function setLines(p, list) {
   p.characters = []; p.segs = [];
   for (const l of list) {
     const c = addCharacter(p, l.name || NONAME, l.how || '');
-    p.segs.push({ id: uid(), t0: +l.t0.toFixed(3), t1: +l.t1.toFixed(3), text: l.text || '', ch: c.id, dub: false, box: l.box || null, take: null });
+    p.segs.push({ id: uid(), t0: +l.t0.toFixed(3), t1: +l.t1.toFixed(3), text: l.text || '', ch: c.id, dub: false, box: null, take: null });
   }
   p.segs.sort((a, b) => a.t0 - b.t0);
 }

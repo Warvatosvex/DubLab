@@ -100,6 +100,11 @@ input[type=checkbox]:checked::after { content: ''; width: 6px; height: 11px; bor
 .acts .btn { padding: 0 10px; font-size: 14px; background: #3a404c; }
 .acts .btn.rec { grid-column: 1 / -1; background: var(--rec); font-size: 16px; min-height: 50px; }
 .acts .btn.rec::before { content: ''; width: 13px; height: 13px; border-radius: 50%; background: currentColor; }
+#quick { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px 2px; }
+#quick .nm { flex: none; max-width: 38%; min-height: 44px; padding: 0 12px; border-radius: 11px; background: var(--c); color: #16181d; font-weight: 700; font-size: 14px; line-height: 1.15; text-align: left; overflow-wrap: anywhere; }
+#quick textarea { flex: 1; min-width: 0; min-height: 44px; max-height: 120px; resize: none; background: var(--card); border: 1.5px solid var(--line); border-radius: 11px; padding: 9px 11px; font-size: 16px; line-height: 1.4; field-sizing: content; }
+#job { padding: 11px 14px; gap: 7px; }
+#job .rowline .btn { background: var(--card2); }
 #job, .note { margin: 6px 12px; padding: 14px; border-radius: 14px; background: var(--card); display: grid; gap: 10px; }
 .prog { height: 6px; border-radius: 3px; background: var(--card2); overflow: hidden; }
 .prog i { display: block; height: 100%; background: var(--text); width: 0; transition: width .3s; }
@@ -130,7 +135,7 @@ input[type=range] { width: 100%; accent-color: #eef0f4; height: 30px; margin: 0;
 .opt { display: grid; gap: 3px; text-align: left; padding: 14px; border-radius: 14px; background: var(--card2); }
 .opt b { font-size: 16px; } .opt span { color: var(--dim); font-size: 14px; }
 .sw { display: flex; gap: 10px; flex-wrap: wrap; }
-.sw button { width: 38px; height: 38px; border-radius: 50%; background: var(--c); }
+.sw button:not(.chip) { width: 38px; height: 38px; border-radius: 50%; background: var(--c); }
 .sw button[aria-pressed=true] { outline: 3px solid #fff; outline-offset: 2px; }
 .check { display: flex; gap: 12px; align-items: center; min-height: 44px; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }

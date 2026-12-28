@@ -8,10 +8,10 @@ import { Recorder } from './recorder.js';
 import { Booth, saveTake } from './booth.js';
 import { importVideo, peaksFrom, makeThumb } from './media.js';
 import { parseSubtitles, decodeText } from './subtitles.js';
-import * as A from './analyze.js';
+import { readAnalysis, mergeAnalysis } from './analysis.js';
 import { buildMixdown } from './mixdown.js';
 
-const settings = { server: '', token: '', latency: 0, monitor: false, denoise: false };
+const settings = { latency: 0, monitor: false, denoise: false };
 const saveSettings = () => P.write('settings.json', JSON.stringify(settings));
 
 let p = null;             // открытый проект
@@ -74,9 +74,9 @@ async function goHome() {
     return h('div', { class: 'proj' },
       h('button', { onclick: guard(() => openProject(x.id)) }, u ? h('img', { src: u, alt: '' }) : h('div', { class: 'ph' }),
         h('div', { style: 'min-width:0' }, h('b', {}, x.name),
-          h('div', { class: 'dim small' }, x.job ? 'Разбирается на ПК' : `${fmt(x.duration)} · ${x.lines ? `озвучено ${x.dubbed} из ${x.lines}` : 'реплики не размечены'}`),
+          h('div', { class: 'dim small' }, x.run ? 'Реплики ещё распознаются' : `${fmt(x.duration)} · ${x.lines ? `озвучено ${x.dubbed} из ${x.lines}` : 'реплики не размечены'}`),
           h('div', { class: 'names' }, x.names.map(([n, c]) => h('span', { style: `color:${c}` }, n))))),
-      h('button', { class: 'ico', 'aria-label': 'Удалить проект', onclick: () => confirmSheet('Удалить проект?', `«${x.name}», все записи и копия видео внутри приложения. Исходный файл в телефоне останется.`, 'Удалить', async () => { await M.deleteProject(x.id); await goHome(); }) },
+      h('button', { class: 'ico', 'aria-label': 'Удалить проект', onclick: () => confirmSheet('Удалить проект?', `«${x.name}», все записи и копия видео внутри приложения. Исходный файл в телефоне останется.`, 'Удалить', async () => { toast('Удаляю'); await P.analyzeCancel(x.id); await M.deleteProject(x.id); await goHome(); }) },
         svg('M6 7h12M10 7V5h4v2M8 7l1 12h6l1-12')));
   }));
   home.replaceChildren(
@@ -98,20 +98,23 @@ async function createProject() {
     onProgress: x => (say ??= progressSheet('Готовлю видео'))('Копирую в приложение', x),
   }); } catch (e) { closeSheet(); await P.remove(M.dir(id)).catch(() => {}); throw e; }
   if (!f) { P.remove(M.dir(id)).catch(() => {}); return; }
+  await importProject(id, src, f.name, say);
+}
+async function importProject(id, src, fileName, say) {
   say ??= progressSheet('Готовлю видео');
   busy = 'import'; P.keepAwake(true);
   try {
     const r = await importVideo(id, src, say);
-    const np = M.newProject(id, f.name.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || 'Без названия', r.duration);
+    const np = M.newProject(id, fileName.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || 'Без названия', r.duration);
     np.video = r.video; np.hasAudio = r.hasAudio;
+    if (r.hasAudio) np.an = { status: 'run', n: 0, want: 'auto' };
     await M.saveProject(np);
   } catch (e) { await P.remove(M.dir(id)).catch(() => {}); throw e; }
   finally { busy = null; closeSheet(); P.keepAwake(false); }
   await openProject(id);
-  if (p.duration > 31 * 60) toast('Видео длиннее 30 минут. Всё будет работать, но разбор и экспорт займут больше времени.');
-  $('#video').addEventListener('seeked', () => { if (p?.id === id) makeThumb(video, id); }, { once: true });
+  if (p.duration > 31 * 60) toast('Видео длиннее 30 минут. Всё будет работать, но распознавание и экспорт займут больше времени.');
+  $('#video').addEventListener('seeked', async () => { if (p?.id !== id) return; await makeThumb(video, id); if (p?.id === id && !engine.playing && !sel) engine.seek(0); }, { once: true });
   engine.seek(Math.min(p.duration * 0.12, 60));
-  if (p.hasAudio) analyzeSheet();
 }
 
 // ---------- редактор ----------
@@ -119,12 +122,17 @@ async function openProject(id) {
   p = await M.loadProject(id); filter = sel = null; engine.mode = 'orig';
   $('#home').hidden = true; $('#editor').hidden = false;
   $('#title').textContent = p.name;
-  const d = M.dir(id); peaks = {};
-  for (const k of p.stems ? ['mix', 'bg', 'vocals'] : ['mix']) {
-    const b = await P.read(`${d}/peaks-${k}.bin`); if (b) peaks[k] = new Peaks(new Uint8Array(b));
-  }
-  if (p.job) followJob();
+  await loadPeaks(); progress = 0; stemsReady = false;
   await reload(); setMode('orig');
+  // Проект без реплик и без следов разбора: видео открыли в старой версии приложения.
+  if (p.hasAudio && !p.an && !p.segs.length) p.an = { status: 'run', n: 0, want: 'auto' };
+  if (p.an?.status === 'run') await startAnalysis();
+}
+async function loadPeaks() {
+  peaks = {};
+  for (const k of p.stems ? ['mix', 'bg', 'vocals'] : ['mix']) {
+    const b = await P.read(`${M.dir(p.id)}/peaks-${k}.bin`); if (b) peaks[k] = new Peaks(new Uint8Array(b));
+  }
 }
 async function reload() {
   const d = M.dir(p.id);
@@ -134,7 +142,7 @@ async function reload() {
 }
 /** После правки данных */
 function touched() { engine.refresh(); timeline.changed(); save(); }
-function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderJob(); lastNow = null; }
+function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderJob(); renderQuick(); lastNow = null; }
 
 const visible = () => filter ? p.segs.filter(s => s.ch === filter) : p.segs;
 
@@ -164,9 +172,9 @@ function renderLines() {
   renderHead();
   const box = $('#lines');
   if (!p.segs.length) {
-    box.replaceChildren(!p.job && h('div', { class: 'note', style: 'margin:6px 0' }, h('b', {}, 'Реплики ещё не размечены'),
-      h('p', { class: 'dim small' }, p.hasAudio ? 'ИИ на вашем ПК запишет текст, узнает имена и отделит фон. Без ПК подойдут субтитры или разметка по паузам.' : 'В этом видео нет звука. Реплики можно взять из субтитров или добавить вручную.'),
-      btn('Разметить реплики', analyzeSheet, 'main')) || '');
+    box.replaceChildren(h('div', { class: 'note', style: 'margin:6px 0' },
+      h('p', { class: 'dim' }, p.an?.status === 'run' ? 'Первые реплики появятся здесь через минуту-другую. Видео и волну уже можно смотреть.' : p.hasAudio ? 'Речи в видео не нашлось.' : 'В этом видео нет звука.'),
+      p.an?.status !== 'run' && btn('Добавить реплику у курсора', addLine)));
     return;
   }
   box.replaceChildren(...visible().map(lineEl), btn('Добавить реплику у курсора', addLine, 'wide'));
@@ -192,6 +200,7 @@ function refreshLine(s) { const el = $('#l-' + s.id); if (el) el.replaceWith(lin
 function select(id, scroll) {
   const old = sel; sel = id; timeline.sel = id; timeline.selSfx = null; timeline.changed();
   for (const x of [old, id]) { const s = x && p.segs.find(q => q.id === x); if (s) refreshLine(s); }
+  renderQuick();
   if (id && scroll) {
     // Прокручиваем так, чтобы волны над списком не ушли с экрана.
     const el = $('#l-' + id), w = $('#work');
@@ -270,7 +279,7 @@ function lineSheet(s) {
 const timeField = (label, v, on) => h('label', { class: 'field' }, label + ', сек', h('input', { type: 'number', inputmode: 'decimal', step: 0.1, min: 0, value: v.toFixed(2), onchange: e => { const x = parseFloat(e.target.value); if (isFinite(x)) on(x); } }));
 function charSelect(s) {
   return h('select', { onchange: e => {
-    if (e.target.value === '+') { const c = M.addCharacter(p, 'Новый герой', 'вручную'); s.ch = c.id; touched(); nameSheet(c); } else { s.ch = e.target.value; touched(); }
+    if (e.target.value === '+') { const c = M.addCharacter(p, 'Новый герой', 'вручную'); s.ch = c.id; s.who = true; touched(); nameSheet(c); } else { s.ch = e.target.value; s.who = true; touched(); }
   } }, p.characters.map(c => h('option', { value: c.id, selected: c.id === s.ch }, c.name)), h('option', { value: '+' }, 'Добавить героя…'));
 }
 function nameSheet(c) {
@@ -280,19 +289,17 @@ function nameSheet(c) {
   sheet('Персонаж',
     h('label', { class: 'field' }, 'Имя', input),
     c.how && h('p', { class: 'dim small' }, `Откуда имя: ${c.how}`),
-    hints.length > 0 && h('div', { class: 'field' }, 'Эти имена звучат в репликах', h('div', { class: 'sw' }, hints.map(n => h('button', { class: 'chip all', style: 'width:auto;height:auto;background:none;border-radius:20px', onclick: () => { input.value = n; } }, n)))),
+    hints.length > 0 && h('div', { class: 'field' }, 'Эти имена звучат в репликах', h('div', { class: 'sw' }, hints.map(n => h('button', { class: 'chip all', onclick: () => { input.value = n; } }, n)))),
     h('div', { class: 'field' }, 'Цвет', h('div', { class: 'sw' }, PALETTE.map(x => h('button', { style: `--c:${x}`, 'aria-label': 'Цвет ' + x, 'aria-pressed': String(x === c.color), onclick: e => { c.color = x; e.target.parentNode.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.target))); touched(); } })))),
     others.length > 0 && h('label', { class: 'field' }, 'Это тот же герой, что и…', h('select', { onchange: e => { if (e.target.value) merge(c, p.characters.find(x => x.id === e.target.value)); } }, h('option', { value: '' }, 'Не объединять'), others.map(x => h('option', { value: x.id }, x.name)))),
     btn('Сохранить', () => {
       const n = input.value.trim(); if (!n) return toast('Впишите имя');
-      const same = p.characters.find(x => x !== c && x.name.toLowerCase() === n.toLowerCase());
-      if (same) return merge(c, same);
-      if (n !== c.name) { c.name = n; c.how = 'исправлено вручную'; }
-      touched(); closeSheet(); render();
+      rename(c, n);
     }, 'main wide'));
 }
 function merge(a, b) {
-  for (const s of p.segs) if (s.ch === a.id) s.ch = b.id;
+  for (const s of p.segs) if (s.ch === a.id) { s.ch = b.id; s.who = true; }
+  b.auto = false;
   p.characters = p.characters.filter(x => x !== a); if (filter === a.id) filter = b.id;
   touched(); closeSheet(); render(); toast(`Реплики перенесены: ${b.name}`);
 }
@@ -333,73 +340,135 @@ function stopAim() { aiming = null; $('#stage').classList.remove('aim'); $('#aim
 }
 let swallow = false; // нажатие, которым ставили рамку, не должно запускать видео
 
-// ---------- разметка ----------
-function analyzeSheet() {
-  const has = p.segs.some(s => s.take);
-  const opt = (t, d, f) => h('button', { class: 'opt', onclick: guard(() => has ? confirmSheet('Заменить разметку?', 'Реплики и ваши записи к ним в этом проекте будут удалены.', 'Заменить', f) : f()) }, h('b', {}, t), h('span', {}, d));
-  sheet('Как разметить реплики',
-    p.hasAudio && opt('ИИ на моём ПК', 'Текст, имена персонажей, отдельно речь и фон', serverSheet),
-    opt('Файл субтитров', 'SRT или VTT. Имена берутся из строк вида «Рик: Привет»', importSubs),
-    p.hasAudio && opt('По паузам, без интернета', 'Только границы реплик. Текст и имена впишете сами', byPauses),
-    btn('Позже', closeSheet));
+// ---------- разбор на устройстве ----------
+let progress = 0, stemsReady = false, merging = null;
+async function startAnalysis() {
+  p.an.status = 'run'; renderJob();
+  if (!P.isNative) return byPauses(); // в браузере моделей нет
+  P.listenAnalysis(onAnalysis);
+  await pull();
+  if (p?.an?.status === 'run') await P.analyze(p.id, M.dir(p.id), p.video, p.duration, p.an.want || 'auto');
 }
-async function wipeTakes() { await P.remove(`${M.dir(p.id)}/takes`).catch(() => {}); }
-async function applyLines(list) {
-  await wipeTakes(); M.setLines(p, list); filter = sel = null; touched(); await save.flush(); closeSheet(); render();
+/** Забрать готовые реплики из файла разбора */
+function pull() {
+  const mine = p;
+  return merging = (merging || Promise.resolve()).catch(() => {}).then(async () => {
+    const st = await readAnalysis(mine.id);
+    if (!st || p !== mine) return;
+    progress = st.progress || 0;
+    const first = !p.segs.length;
+    if (mergeAnalysis(p, st)) { touched(); refreshList(); }
+    renderJob();
+    if (first && p.segs.length && !sel) toast('Первые реплики готовы, можно озвучивать. Остальные появятся по ходу.');
+    if (st.done && p.an.status === 'run') await finishAnalysis();
+  });
+}
+/** Новые реплики не должны сбивать то, что человек делает прямо сейчас */
+function refreshList() {
+  if (!$('#booth').hidden) return;
+  const typing = document.activeElement?.closest?.('#quick');
+  renderChips(); renderLines(); timeline.changed(); if (!typing) renderQuick();
+}
+function onAnalysis(e) {
+  if (!p || e.id !== p.id) return;
+  if (e.status === 'run' || e.status === 'done') return pull().catch(fail);
+  if (e.status === 'error') { console.error(e.error); guard(analysisFailed)(e.error); }
+}
+async function finishAnalysis() {
+  const mine = p, d = M.dir(p.id);
+  progress = 0.98; renderJob('Рисую волны речи и фона');
+  for (const k of ['bg', 'vocals']) await peaksFrom(`${d}/${k}.m4a`, `${d}/peaks-${k}.bin`, mine.duration);
+  mine.an.status = 'done'; mine.stems = true;
+  await M.saveProject(mine);
+  if (p !== mine) return;
+  stemsReady = true; renderJob(); // подключим дорожки, когда плеер и запись свободны
+  if (!p.segs.length) return refreshList();
+  const lost = p.characters.filter(c => c.how === 'имя не прозвучало').length;
+  toast(`Готово: ${plural(p.segs.length, 'реплика', 'реплики', 'реплик')}.` + (lost ? ' Не все имена прозвучали. Нажмите на имя над волной, чтобы вписать.' : ''));
+}
+async function analysisFailed(error) {
+  p.an.status = 'error'; p.an.error = error; renderJob(); save();
+  if (!p.segs.length) return byPauses(`Распознать речь не вышло: ${error}. Реплики нарезаны по паузам, текст можно вписать.`);
+  toast(`Распознавание остановилось: ${error}. Готовые реплики сохранены, продолжить можно в меню проекта.`);
+}
+function byPauses(text) {
+  const list = peaks.mix ? splitByPauses(peaks.mix.levels[0]) : [];
+  if (p.an.status === 'run') p.an.status = 'done';
+  M.setLines(p, list); touched(); render();
+  if (list.length) toast(text || `Нарезано по паузам: ${plural(list.length, 'реплика', 'реплики', 'реплик')}. Нажмите на реплику, чтобы вписать текст и имя.`);
+}
+function renderJob(text) {
+  const b = $('#job'); b.hidden = p.an?.status !== 'run'; if (b.hidden) return;
+  b.replaceChildren(h('div', { class: 'rowline' }, h('span', { class: 'small' }, text || (progress ? `Распознаю речь и имена · ${Math.round(progress * 100)}%` : 'Готовлю распознавание')), btn('Стоп', stopAnalysis, 'small')),
+    h('div', { class: 'prog' }, h('i', { style: `width:${Math.max(3, progress * 100)}%` })));
+}
+async function stopAnalysis() {
+  toast('Останавливаю'); await P.analyzeCancel(p.id); p.an.status = 'stopped'; save(); renderJob(); renderLines();
+}
+function restartAnalysis(want) {
+  const go = async () => {
+    closeSheet(); toast('Начинаю заново'); const d = M.dir(p.id);
+    await P.analyzeCancel(p.id); for (const f of ['analysis.json', 'takes']) await P.remove(`${d}/${f}`).catch(() => {});
+    p.segs = []; p.characters = []; filter = sel = null; progress = 0; p.an = { status: 'run', n: 0, want };
+    touched(); await save.flush(); render(); await startAnalysis();
+  };
+  return p.segs.some(s => s.take || s.who) ? confirmSheet('Распознать заново?', 'Реплики, правки и ваши записи к ним в этом проекте будут удалены.', 'Распознать', go) : go();
 }
 async function importSubs() {
   const tmp = `${M.dir(p.id)}/subs.tmp`;
   const f = await P.pick(tmp, { types: ['application/x-subrip', 'text/*', 'application/octet-stream'], accept: '.srt,.vtt' }); if (!f) return;
   const list = parseSubtitles(decodeText(await P.read(tmp))).filter(l => l.t0 < p.duration); await P.remove(tmp);
   if (!list.length) throw new Error('В файле не нашлось реплик с таймкодами. Нужен SRT или VTT.');
-  await applyLines(list);
-  const named = p.characters.filter(c => c.name !== M.NONAME).length;
-  toast(plural(list.length, 'реплика', 'реплики', 'реплик') + (named ? `, имён: ${named}` : '. Имён в файле нет, их можно вписать'));
+  const go = async () => {
+    await P.analyzeCancel(p.id); if (p.an) p.an.status = 'done';
+    await P.remove(`${M.dir(p.id)}/takes`).catch(() => {}); M.setLines(p, list); filter = sel = null; touched(); await save.flush(); closeSheet(); render();
+  };
+  return p.segs.some(s => s.take) ? confirmSheet('Заменить реплики?', 'Текущие реплики и ваши записи к ним будут удалены.', 'Заменить', go) : go();
 }
-async function byPauses() {
-  const list = splitByPauses((peaks.vocals || peaks.mix).levels[0]);
-  if (!list.length) throw new Error('Пауз не слышно: звук слишком ровный. Попробуйте субтитры.');
-  await applyLines(list); toast(`Нашлось: ${plural(list.length, 'реплика', 'реплики', 'реплик')}`);
+function projectSheet() {
+  const name = h('input', { value: p.name, maxLength: 120 });
+  const langs = [['auto', 'Определять самому'], ['ru', 'Русский'], ['uk', 'Українська'], ['en', 'English'], ['pl', 'Polski'], ['de', 'Deutsch'], ['fr', 'Français'], ['es', 'Español'], ['it', 'Italiano'], ['ja', '日本語']];
+  const lang = h('select', {}, langs.map(([v, t]) => h('option', { value: v, selected: v === (p.an?.want || 'auto') }, t)));
+  sheet('Проект', h('label', { class: 'field' }, 'Название', name),
+    p.hasAudio && P.isNative && h('label', { class: 'field' }, 'Язык речи в видео', lang),
+    p.hasAudio && P.isNative && ['stopped', 'error'].includes(p.an?.status) && btn('Продолжить распознавание', () => { closeSheet(); return startAnalysis(); }, 'wide'),
+    p.hasAudio && P.isNative && btn('Распознать заново', () => restartAnalysis(lang.value), 'wide'),
+    btn('Взять реплики из файла субтитров', importSubs, 'wide'),
+    btn('Сохранить', () => { p.name = name.value.trim() || p.name; $('#title').textContent = p.name; save(); closeSheet(); }, 'main wide'));
 }
-function serverFields() {
-  return [
-    h('label', { class: 'field' }, 'Адрес ПК', h('input', { value: settings.server, placeholder: '192.168.0.10:8765', autocapitalize: 'off', spellcheck: false, oninput: e => { settings.server = e.target.value; } })),
-    h('label', { class: 'field' }, 'Код доступа', h('input', { value: settings.token, placeholder: 'Из окна сервера', autocapitalize: 'off', spellcheck: false, oninput: e => { settings.token = e.target.value.trim(); } }))];
+
+// ---------- правка в одно касание под волной ----------
+function renderQuick() {
+  const q = $('#quick'), s = sel && p.segs.find(x => x.id === sel); q.hidden = !s; if (!s) return;
+  const c = M.charOf(p, s);
+  q.style.setProperty('--c', c.color);
+  q.replaceChildren(h('button', { class: 'nm', onclick: () => whoSheet(s) }, c.name),
+    h('textarea', { rows: 1, value: s.text, placeholder: 'Текст реплики', 'aria-label': 'Текст реплики', oninput: e => {
+      // Строку в списке меняем на месте: если её пересоздать, следующее касание по кнопке пропадёт.
+      s.text = e.target.value; save();
+      const t = $(`#l-${s.id} .tx`); if (t) { t.textContent = s.text || 'Без текста'; t.classList.toggle('none', !s.text); }
+    } }));
 }
-function serverSheet() {
-  let title = p.name;
-  sheet('Разбор на ПК', h('p', { class: 'dim small' }, 'Запустите сервер на ПК. Телефон и ПК должны быть в одной сети Wi-Fi. Адрес и код сервер покажет в своём окне.'), ...serverFields(),
-    h('label', { class: 'field' }, 'Что это за серия', h('input', { value: title, placeholder: 'Например: Рик и Морти, 1 сезон 3 серия', oninput: e => { title = e.target.value; } })),
-    h('p', { class: 'dim small' }, 'Название помогает правильно узнать имена.'),
-    btn('Начать разбор', () => runServer(title), 'main wide'));
+function whoSheet(s) {
+  const c = M.charOf(p, s), n = p.segs.filter(x => x.ch === s.ch).length;
+  const input = h('input', { value: '', placeholder: 'Новое имя', maxLength: 40, autocapitalize: 'words' });
+  const taken = new Set(p.characters.map(x => x.name)), hints = M.mentionedNames(p).filter(x => !taken.has(x));
+  const done = () => { touched(); closeSheet(); render(); };
+  const pick = x => { s.ch = x.id; s.who = true; done(); };
+  sheet('Кто говорит', h('p', { class: 'dim' }, s.text ? `«${s.text}»` : `Реплика на ${fmt(s.t0, true)}`),
+    h('div', { class: 'sw' }, p.characters.map(x => h('button', { class: 'chip who', style: `--c:${x.color}`, 'aria-pressed': String(x === c), onclick: () => pick(x) }, x.name))),
+    h('label', { class: 'field' }, 'Другое имя', input),
+    hints.length > 0 && h('div', { class: 'sw' }, hints.map(t => h('button', { class: 'chip all who', onclick: () => { input.value = t; } }, t))),
+    h('div', { class: 'two' },
+      btn('Только здесь', () => { const t = input.value.trim(); if (!t) return toast('Впишите имя'); pick(M.addCharacter(p, t, 'вручную')); }),
+      btn(`Везде (${n})`, () => { const t = input.value.trim(); if (!t) return toast('Впишите имя'); rename(c, t); }, 'main')),
+    btn('Цвет и объединение героев', () => nameSheet(c), 'wide'));
 }
-async function runServer(title) {
-  settings.server = A.normalizeUrl(settings.server); await saveSettings();
-  if (!settings.server) return toast('Впишите адрес ПК');
-  const say = progressSheet('Разбор на ПК'); busy = 'upload'; P.keepAwake(true);
-  try { await A.start(p, settings, title, s => say(s.stage, s.progress)); }
-  catch (e) { throw e.status ? e : new Error(`ПК не отвечает по адресу ${settings.server}. Проверьте, что сервер запущен, а сеть одна и та же. (${e.message})`); }
-  finally { busy = null; closeSheet(); P.keepAwake(false); }
-  followJob();
-}
-let jobState = null;
-async function followJob() {
-  const mine = p; jobState = { stage: 'Спрашиваю ПК', progress: null }; renderLines(); renderJob();
-  try {
-    const ok = await A.follow(mine, settings.token, s => { jobState = s; if (p === mine) renderJob(); }, () => p === mine);
-    if (ok && p === mine) {
-      await wipeTakes(); await openProject(mine.id);
-      const nn = p.characters.filter(c => c.how === 'имя не прозвучало').length;
-      toast(`Готово: ${plural(p.segs.length, 'реплика', 'реплики', 'реплик')}` + (p.notes?.length ? '. ' + p.notes.join(' ') : nn ? '. Часть имён не прозвучала, проверьте их.' : ''));
-    }
-  } catch (e) { if (p === mine) { jobState = null; renderLines(); renderJob(); fail(e); } }
-}
-function renderJob() {
-  const b = $('#job'); b.hidden = !(p.job && jobState); if (b.hidden) return;
-  const x = jobState.progress;
-  b.replaceChildren(h('b', {}, jobState.stage + (x != null ? ` · ${Math.round(x * 100)}%` : '')), h('div', { class: 'prog' }, h('i', { style: `width:${(x ?? 0.03) * 100}%` })),
-    h('p', { class: 'dim small' }, 'Работает на ПК. Можно закрыть приложение и вернуться позже.'),
-    btn('Не ждать', () => confirmSheet('Перестать ждать результат?', 'Разбор на ПК придётся запускать заново.', 'Не ждать', async () => { p.job = null; await save.flush(); await M.saveProject(p); await openProject(p.id); }), 'small'));
+function rename(c, name) {
+  const same = p.characters.find(x => x !== c && x.name.toLowerCase() === name.toLowerCase());
+  if (same) return merge(c, same);
+  if (name !== c.name) { c.name = name; c.how = 'исправлено вручную'; c.auto = false; for (const s of p.segs) if (s.ch === c.id) s.who = true; }
+  touched(); closeSheet(); render();
 }
 
 // ---------- громкость, эффекты, настройки ----------
@@ -408,7 +477,7 @@ function mixerSheet() {
   sheet('Громкость и эффекты',
     p.stems ? range('Фон: музыка и шумы', 0, 1.5, 0.05, p.mix.bg, pct, upd(v => { p.mix.bg = v; }))
       : range('Оригинал под моей репликой', 0, 1, 0.05, p.mix.duck, pct, upd(v => { p.mix.duck = v; })),
-    !p.stems && h('p', { class: 'dim small' }, 'Фон пока не отделён от речи, поэтому под вашей репликой приглушается весь звук. После разбора на ПК музыка и шумы останутся.'),
+    !p.stems && h('p', { class: 'dim small' }, p.an?.status === 'run' ? 'Фон ещё отделяется от речи. Когда закончится, музыка и шумы под вашей репликой останутся как были.' : 'Фон не отделён от речи, поэтому под вашей репликой приглушается весь звук.'),
     range('Моя озвучка', 0, 2, 0.05, p.mix.voice, pct, upd(v => { p.mix.voice = v; })),
     h('b', {}, 'Свои эффекты'),
     ...p.sfx.map(f => h('div', { class: 'field' }, h('div', { class: 'rowline' }, h('span', { style: 'color:var(--text);font-size:16px' }, `${f.name} · ${fmt(f.t, true)}`),
@@ -428,8 +497,7 @@ async function addSfx() {
 }
 function settingsSheet() {
   const check = (k, t) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: settings[k], onchange: e => { settings[k] = e.target.checked; saveSettings(); } }), t);
-  sheet('Настройки', ...serverFields(),
-    btn('Проверить связь', async () => { settings.server = A.normalizeUrl(settings.server); await saveSettings(); try { const r = await A.ping(settings.server, settings.token); toast(`ПК на связи. ${r.summary}`); } catch (e) { throw e.status ? e : new Error('ПК не отвечает. Проверьте адрес, сеть и брандмауэр Windows.'); } }, 'wide'),
+  sheet('Настройки',
     check('monitor', 'Слышать оригинал во время записи (только в наушниках)'), check('denoise', 'Шумоподавление микрофона'),
     range('Задержка микрофона', -100, 400, 10, settings.latency, v => v + ' мс', v => { settings.latency = v; }, saveSettings),
     h('p', { class: 'dim small' }, 'Если записи всегда звучат чуть позже, чем нужно, увеличьте задержку. С Bluetooth-наушниками она обычно больше.'),
@@ -474,6 +542,7 @@ const timeline = new Timeline($('#wave'), $('#map'), {
     const pk = new Peaks(Uint8Array.from(atob(s.take.peaks), x => x.charCodeAt(0))); timeline.takePeaks.set(s.id, { path: s.take.path, pk }); return pk;
   },
   tap(hit, t) {
+    if (hit?.kind === 'name') { select(hit.seg.id); return whoSheet(hit.seg); }
     if (hit?.sfx) { select(null); timeline.selSfx = hit.sfx.id; timeline.changed(); return; }
     if (hit?.seg) { if (filter && hit.seg.ch !== filter) { filter = null; render(); } select(hit.seg.id, true); } else if (sel) select(null);
     timeline.selSfx = null; engine.seek(t); timeline.dirty = true;
@@ -488,10 +557,7 @@ $('#m-dub').onclick = () => { setMode('dub'); if (!p.segs.some(M.isDubbed) && !p
 $('#zin').onclick = () => timeline.zoom(1.6); $('#zout').onclick = () => timeline.zoom(1 / 1.6);
 $('#back').onclick = () => window.dublabBack();
 $('#mixer').onclick = mixerSheet; $('#export').onclick = guard(exportSheet);
-$('#title').onclick = () => {
-  const i = h('input', { value: p.name, maxLength: 120 });
-  sheet('Проект', h('label', { class: 'field' }, 'Название', i), btn('Разметить реплики заново', analyzeSheet, 'wide'), btn('Сохранить', () => { p.name = i.value.trim() || p.name; $('#title').textContent = p.name; save(); closeSheet(); }, 'main wide'));
-};
+$('#title').onclick = projectSheet;
 document.addEventListener('visibilitychange', () => { if (document.hidden && p) { if (!$('#booth').hidden) booth.close(); engine.pause(); save.flush(); } });
 
 const ICON = { play: 'M8 5.5v13l11-6.5z', pause: 'M8 6v12M16 6v12' }; let lastPlay = null, lastNow = null;
@@ -501,6 +567,7 @@ function loop(now) {
     const t = engine.t; $('#clock').textContent = fmt(t, true);
     if (lastPlay !== engine.playing) { lastPlay = engine.playing; $('#play').replaceChildren(svg(lastPlay ? ICON.pause : ICON.play)); $('#stage').classList.toggle('playing', lastPlay); }
     renderSpeakers(t);
+    if (stemsReady && !engine.playing && $('#booth').hidden) { stemsReady = false; guard(async () => { const t0 = engine.t; await loadPeaks(); await reload(); engine.seek(t0); })(); }
     if (engine.playing) {
       const s = p.segs.find(q => t >= q.t0 && t <= q.t1);
       if (s?.id !== lastNow) { if (lastNow) $('#l-' + lastNow)?.classList.remove('now'); lastNow = s?.id ?? null; if (s) $('#l-' + s.id)?.classList.add('now'); }
@@ -514,4 +581,6 @@ guard(async () => {
   const b = await P.read('settings.json'); if (b) Object.assign(settings, JSON.parse(new TextDecoder().decode(b)));
   await goHome(); requestAnimationFrame(loop);
 })();
+// Точка входа для проверки на эмуляторе: файл уже лежит в projects/<id>/source.
+window.dublabImport = (id, name) => { guard(importProject)(id, `${M.dir(id)}/source`, name); };
 if (!P.isNative) window.__dub = { get p() { return p; }, engine, timeline, settings }; // для отладки в браузере

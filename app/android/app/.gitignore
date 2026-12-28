@@ -1,2 +1,6 @@
 /build/*
 !/build/.npmkeep
+
+libs/*.aar
+src/main/assets/models
+.cxx

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(dubsep C)
+add_library(dubsep SHARED separator.c)
+target_link_libraries(dubsep log dl)
+target_link_options(dubsep PRIVATE -Wl,-z,max-page-size=16384)

@@ -1,6 +1,6 @@
-// Единая точка доступа к файлам, FFmpeg и сети.
+// Единая точка доступа к файлам, FFmpeg и разбору речи.
 // В APK работает через плагин Dub (DubPlugin.java), в обычном браузере —
-// через IndexedDB: там удобно править интерфейс, но экспорта нет.
+// через IndexedDB: там удобно править интерфейс, но распознавания и экспорта нет.
 const Dub = window.__fakeDub ||
   (window.Capacitor?.isNativePlatform?.() ? window.capacitorExports.registerPlugin('Dub') : null);
 
@@ -12,6 +12,7 @@ export async function init() {
   if (!isNative) return;
   root = (await Dub.info()).root;
   Dub.addListener('progress', e => listeners.get(e.id)?.(e.p));
+  Dub.addListener('analysis', e => onAnalysis?.(e));
 }
 
 async function withProgress(id, cb, fn) {
@@ -118,40 +119,8 @@ export const ffmpegCancel = () => Dub?.ffmpegCancel();
 export const saveToGallery = (path, name) => Dub.saveToGallery({ path, name });
 export async function keepAwake(on) { try { await Dub?.keepAwake({ on }); } catch { /* не критично */ } }
 
-// ---------- сеть ----------
-export async function http(method, u, { token = '', json } = {}) {
-  let status, body;
-  if (isNative) {
-    ({ status, body } = await Dub.http({ method, url: u, token, ...(json !== undefined && { body: JSON.stringify(json) }) }));
-  } else {
-    const r = await fetch(u, {
-      method, headers: { 'X-Token': token, ...(json !== undefined && { 'Content-Type': 'application/json' }) },
-      body: json !== undefined ? JSON.stringify(json) : undefined,
-    });
-    status = r.status; body = await r.text();
-  }
-  let data; try { data = JSON.parse(body); } catch { data = null; }
-  if (status >= 400) {
-    const e = new Error(status === 401 ? 'Код доступа не подошёл. Он написан в окне сервера.' : data?.detail || `Сервер ответил ${status}`);
-    e.status = status; throw e;
-  }
-  return data;
-}
-
-export async function upload(path, u, token, onProgress) {
-  if (isNative) {
-    const r = await withProgress('upload', onProgress, () => Dub.upload({ path, url: u, token, id: 'upload' }));
-    if (r.status >= 400) throw new Error(`Сервер не принял видео (${r.status})`);
-    return;
-  }
-  const b = await idb('readonly', s => s.get(path));
-  const r = await fetch(u, { method: 'PUT', headers: { 'X-Token': token }, body: b });
-  if (!r.ok) throw new Error(`Сервер не принял видео (${r.status})`);
-}
-
-export async function download(u, path, token, onProgress) {
-  if (isNative) return withProgress('download', onProgress, () => Dub.download({ url: u, path, token, id: 'download' }));
-  const r = await fetch(u, { headers: { 'X-Token': token } });
-  if (!r.ok) throw new Error(`Сервер ответил ${r.status}`);
-  await write(path, new Uint8Array(await r.arrayBuffer()));
-}
+// ---------- разбор речи на устройстве ----------
+let onAnalysis = null;
+export const listenAnalysis = f => { onAnalysis = f; };
+export const analyze = (id, folder, video, duration, lang) => Dub.analyze({ id, dir: folder, video, duration, lang });
+export const analyzeCancel = async id => { await Dub?.analyzeCancel({ id }); };

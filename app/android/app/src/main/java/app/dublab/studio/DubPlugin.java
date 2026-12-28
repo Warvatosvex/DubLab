@@ -24,29 +24,28 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * Всё, чего не умеет WebView: выбор файла без загрузки в память, FFmpeg,
- * потоковая передача больших файлов на ПК и сохранение ролика в галерею.
+ * разбор речи на устройстве и сохранение ролика в галерею.
  * Пути в вызовах относительные, корень один: files/ приложения.
  */
 @CapacitorPlugin(name = "Dub")
 public class DubPlugin extends Plugin {
 
     private final ExecutorService io = Executors.newCachedThreadPool();
+    private final Map<String, Long> running = new ConcurrentHashMap<>();
 
     // ---------- файлы ----------
 
@@ -222,9 +221,10 @@ public class DubPlugin extends Plugin {
             List<String> args = call.getArray("args").toList();
             String id = call.getString("id", "ffmpeg");
             double duration = call.getDouble("duration", 0.0);
-            FFmpegKit.executeWithArgumentsAsync(
+            FFmpegSession session = FFmpegKit.executeWithArgumentsAsync(
                 args.toArray(new String[0]),
                 (FFmpegSession s) -> {
+                    running.remove(id);
                     if (ReturnCode.isSuccess(s.getReturnCode())) {
                         call.resolve();
                     } else if (ReturnCode.isCancel(s.getReturnCode())) {
@@ -240,6 +240,7 @@ public class DubPlugin extends Plugin {
                     if (duration > 0) progress(id, st.getTime() / 1000.0 / duration);
                 }
             );
+            running.put(id, session.getSessionId());
         } catch (Exception e) {
             call.reject("FFmpeg не запустился: " + e.getMessage());
         }
@@ -247,7 +248,8 @@ public class DubPlugin extends Plugin {
 
     @PluginMethod
     public void ffmpegCancel(PluginCall call) {
-        FFmpegKit.cancel();
+        // Только команды интерфейса: у разбора свои сеансы, их отмена экспорта не трогает.
+        for (long id : running.values()) FFmpegKit.cancel(id);
         call.resolve();
     }
 
@@ -265,81 +267,38 @@ public class DubPlugin extends Plugin {
         });
     }
 
-    // ---------- сеть (потоково, минуя память WebView) ----------
+    // ---------- разбор на устройстве ----------
 
-    private HttpURLConnection open(PluginCall call, String method) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(call.getString("url")).openConnection();
-        c.setRequestMethod(method);
-        c.setConnectTimeout(8000);
-        c.setReadTimeout(120000);
-        String token = call.getString("token", "");
-        if (token != null && !token.isEmpty()) c.setRequestProperty("X-Token", token);
-        return c;
+    @Override
+    public void load() {
+        AnalyzeService.events = (id, status, p, error) -> {
+            JSObject e = new JSObject();
+            e.put("id", id);
+            e.put("status", status);
+            e.put("p", p);
+            e.put("error", error);
+            notifyListeners("analysis", e);
+        };
     }
 
-    private String body(HttpURLConnection c) throws IOException {
-        InputStream in = c.getResponseCode() < 400 ? c.getInputStream() : c.getErrorStream();
-        if (in == null) return "";
-        try (InputStream is = in; ByteArrayOutputStream os = new ByteArrayOutputStream()) {
-            byte[] b = new byte[8192];
-            int n;
-            while ((n = is.read(b)) > 0) os.write(b, 0, n);
-            return os.toString("UTF-8");
+    /** Начать или продолжить разбор. Результат копится в dir/analysis.json. */
+    @PluginMethod
+    public void analyze(PluginCall call) {
+        try {
+            AnalyzeService.submit(getContext(), call.getString("id"), resolve(call.getString("dir")), resolve(call.getString("video")),
+                call.getDouble("duration", 0.0), call.getString("lang", "auto"));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage());
         }
     }
 
-    private void finish(PluginCall call, HttpURLConnection c) throws IOException {
-        JSObject r = new JSObject();
-        r.put("status", c.getResponseCode());
-        r.put("body", body(c));
-        c.disconnect();
-        call.resolve(r);
-    }
-
     @PluginMethod
-    public void http(PluginCall call) {
+    public void analyzeCancel(PluginCall call) {
+        String id = call.getString("id");
         async(call, () -> {
-            HttpURLConnection c = open(call, call.getString("method", "GET"));
-            String payload = call.getString("body");
-            if (payload != null) {
-                byte[] b = payload.getBytes(StandardCharsets.UTF_8);
-                c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                c.setFixedLengthStreamingMode(b.length);
-                try (OutputStream os = c.getOutputStream()) {
-                    os.write(b);
-                }
-            }
-            finish(call, c);
-        });
-    }
-
-    @PluginMethod
-    public void upload(PluginCall call) {
-        async(call, () -> {
-            File f = resolve(call.getString("path"));
-            HttpURLConnection c = open(call, "PUT");
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/octet-stream");
-            c.setFixedLengthStreamingMode(f.length());
-            try (InputStream in = new FileInputStream(f); OutputStream os = c.getOutputStream()) {
-                copy(in, os, f.length(), call.getString("id", "upload"));
-            }
-            finish(call, c);
-        });
-    }
-
-    @PluginMethod
-    public void download(PluginCall call) {
-        async(call, () -> {
-            HttpURLConnection c = open(call, "GET");
-            if (c.getResponseCode() != 200) throw new IOException("Сервер ответил " + c.getResponseCode());
-            File dest = resolveForWrite(call.getString("path"));
-            File tmp = new File(dest.getPath() + ".part");
-            try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(tmp)) {
-                copy(in, os, c.getContentLengthLong(), call.getString("id", "download"));
-            }
-            if (!tmp.renameTo(dest)) throw new IOException("Не удалось сохранить " + dest.getName());
+            AnalyzeService.cancel(id);
+            for (int i = 0; i < 600 && AnalyzeService.busy(id); i++) Thread.sleep(100);
             call.resolve();
         });
     }

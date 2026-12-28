@@ -151,7 +151,7 @@ export class Timeline {
 
   labels() {
     const g = this.g, p = this.p; g.font = '500 10px Onest, sans-serif'; g.textBaseline = 'middle';
-    const L = [[LANES.speech, p.stems ? 'Речь' : 'Оригинал', true], [LANES.dub, 'Озвучка', true], [LANES.bg, p.stems ? 'Фон' : 'Фон: появится после разделения на ПК', !p.stems], [LANES.sfx, 'Эффекты', !p.sfx.length]];
+    const L = [[LANES.speech, p.stems ? 'Речь' : 'Оригинал', true], [LANES.dub, 'Озвучка', true], [LANES.bg, p.stems ? 'Фон' : p.an?.status === 'run' ? 'Фон: отделяю от речи' : 'Фон не отделён', !p.stems], [LANES.sfx, 'Эффекты', !p.sfx.length]];
     for (const [[y, hh], text, strong] of L) {
       const ww = g.measureText(text).width, yy = y + hh - 8;
       g.fillStyle = 'rgba(22,24,29,.78)'; g.fillRect(0, yy - 8, ww + 12, 16);
@@ -241,6 +241,10 @@ export class Timeline {
   hit(x, y) {
     const t = this.time(x), inLane = ([a, b]) => y >= a - 2 && y < a + b + 4, p = this.p;
     const sel = this.sel && p.segs.find(s => s.id === this.sel);
+    if (y >= NAME_Y - 4 && y < LANES.speech[0]) {
+      const s = p.segs.find(q => t >= q.t0 && t <= q.t1);
+      if (s) return { kind: 'name', seg: s };
+    }
     if (y >= NAME_Y - 2 && y < LANES.speech[0] + LANES.speech[1] + 3) {
       if (sel) {
         const d0 = Math.abs(x - this.x(sel.t0)), d1 = Math.abs(x - this.x(sel.t1)), a = sel.t0, b = sel.t1, off = sel.take?.offset;
