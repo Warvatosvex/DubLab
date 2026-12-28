@@ -37,10 +37,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Разбор серии прямо на телефоне, минута за минутой:
+ * Разбор серии прямо на телефоне, кусками по полминуты:
  * речь отдельно от фона → границы реплик → текст → отпечаток голоса.
- * После каждой минуты состояние сохраняется в analysis.json, поэтому реплики появляются
- * по ходу дела, а прерванный разбор продолжается с того же места.
+ * После каждого куска состояние сохраняется в analysis.json, поэтому прерванный разбор
+ * продолжается с того же места.
  */
 final class Analyzer implements AutoCloseable {
     interface Listener {
@@ -48,7 +48,7 @@ final class Analyzer implements AutoCloseable {
     }
 
     private static final int SR = 44100, SR16 = 16000, WIN = 512;
-    private static final int CHUNK = 60, MARGIN = 1; // секунды
+    private static final int CHUNK = 30, MARGIN = 1; // секунды
     private static final String M = "models/";
 
     private final Context ctx;
@@ -94,6 +94,8 @@ final class Analyzer implements AutoCloseable {
         voc = new File(dir, "voc.pcm");
         bg = new File(dir, "bg.pcm");
         st = state.exists() ? new JSONObject(new String(Files.readAllBytes(state.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
+        // Разбор начала прежняя версия с другой длиной куска: продолжить его нельзя.
+        if (!st.optBoolean("done") && st.optInt("len", CHUNK) != CHUNK) st = new JSONObject();
         lines = st.optJSONArray("lines");
         if (lines == null) lines = new JSONArray();
         lang = st.optString("lang", "auto".equals(wantLang) ? "" : wantLang);
@@ -112,6 +114,8 @@ final class Analyzer implements AutoCloseable {
         if (dir.getUsableSpace() + have < need) {
             throw new IOException("Мало места: на время разбора нужно около " + (need / 1048576) + " МБ");
         }
+        chunks = Math.max(1, (int) Math.ceil(duration / CHUNK));
+        at(k, 0);
         openModels();
         long frame = 4L;
         truncate(voc, (long) k * CHUNK * SR * frame);
@@ -121,26 +125,40 @@ final class Analyzer implements AutoCloseable {
         for (; (long) k * CHUNK < duration; k++) {
             if (stopped) return false;
             int from = Math.max(0, k * CHUNK - MARGIN), skip = (k * CHUNK - from) * SR;
+            at(k, 0.05);
             float[][] in = decode(from, k * CHUNK + CHUNK + MARGIN - from);
             if (in[0].length <= skip) break;
+            at(k, 0.1);
             float[][] s = sep.split(in[0], in[1], SR);
+            at(k, 0.5);
+            now = k;
             int end = Math.min(skip + CHUNK * SR, in[0].length);
             append(voc, s[0], s[1], skip, end);
             append(bg, s[2], s[3], skip, end);
             feed(to16k(s[0], s[1], skip, end));
             collect(false);
-            save(k + 1, Math.min(0.96, (k + 1.0) * CHUNK / duration * 0.96), false);
+            save(k + 1, false);
+            at(k + 1, 0);
         }
         if (stopped) return false;
         vad.flush();
         collect(true);
         closeModels();
         encode(voc, new File(dir, "vocals.m4a"));
+        listener.onProgress(0.97);
         encode(bg, new File(dir, "bg.m4a"));
-        save(k, 1, true);
+        save(k, true);
+        listener.onProgress(1);
         voc.delete();
         bg.delete();
         return true;
+    }
+
+    private int chunks, now;
+
+    /** Доля готового: k полных кусков и часть f текущего. Последние 6% — кодирование дорожек. */
+    private void at(int k, double f) {
+        listener.onProgress(Math.min(0.94, 0.94 * (k + f) / chunks));
     }
 
     // ---------- модели ----------
@@ -361,9 +379,11 @@ final class Analyzer implements AutoCloseable {
         }
         if (waiting.isEmpty()) return;
         if (lang.isEmpty() && !detectLanguage(last)) return;
+        int done = 0;
         for (Piece p : waiting) {
             if (stopped) return;
             recognize(p);
+            if (!last) at(now, 0.5 + 0.5 * ++done / waiting.size());
         }
         waiting.clear();
     }
@@ -458,14 +478,14 @@ final class Analyzer implements AutoCloseable {
         return Base64.encodeToString(o, Base64.NO_WRAP);
     }
 
-    private void save(int chunk, double progress, boolean done) throws IOException, JSONException {
+    private void save(int chunk, boolean done) throws IOException, JSONException {
         st.put("chunk", chunk);
         st.put("lang", lang);
         // Пока язык не ясен, реплики ждут: при продолжении их надо услышать заново.
         double heard = waiting.isEmpty() ? lastEnd / (double) SR16 : waiting.get(0).t0;
         st.put("heard", heard);
         st.put("lines", lines);
-        st.put("progress", progress);
+        st.put("len", CHUNK);
         st.put("done", done);
         File t = new File(state.getPath() + ".tmp");
         try (FileOutputStream o = new FileOutputStream(t)) {
@@ -473,6 +493,5 @@ final class Analyzer implements AutoCloseable {
             o.getFD().sync();
         }
         if (!t.renameTo(state)) throw new IOException("Не удалось сохранить разбор");
-        listener.onProgress(progress);
     }
 }

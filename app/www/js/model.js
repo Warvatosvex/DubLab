@@ -38,16 +38,16 @@ export function newProject(id, name, duration) {
   return {
     v: 1, id, name, duration, created: Date.now(), characters: [], segs: [], sfx: [],
     stems: false, an: null, // an — состояние разбора на устройстве
-    mix: { bg: 1, voice: 1, duck: 0.15 }, // фон, моя озвучка, приглушение оригинала без разделения
+    mix: { bg: 1, bgOn: true, voice: 1, duck: 0.15 }, // фон, моя озвучка, приглушение оригинала без разделения
   };
 }
 
-export const NONAME = 'Без имени';
+export const NONAME = 'Без имени', GREY = '#9aa6b8';
 export function addCharacter(p, name, how = '') {
   const same = p.characters.find(c => c.name.toLowerCase() === name.toLowerCase());
   if (same) return same;
   const used = new Set(p.characters.map(c => c.color));
-  const c = { id: uid(), name, how, color: PALETTE.find(x => !used.has(x)) || PALETTE[p.characters.length % PALETTE.length] };
+  const c = { id: uid(), name, how, color: name === NONAME ? GREY : PALETTE.find(x => !used.has(x)) || PALETTE[p.characters.length % PALETTE.length] };
   p.characters.push(c);
   return c;
 }
@@ -57,12 +57,14 @@ export function setLines(p, list) {
   p.characters = []; p.segs = [];
   for (const l of list) {
     const c = addCharacter(p, l.name || NONAME, l.how || '');
-    p.segs.push({ id: uid(), t0: +l.t0.toFixed(3), t1: +l.t1.toFixed(3), text: l.text || '', ch: c.id, dub: false, box: null, take: null });
+    p.segs.push({ id: uid(), t0: +l.t0.toFixed(3), t1: +l.t1.toFixed(3), text: l.text || '', ch: c.id, dub: true, box: null, take: null });
   }
   p.segs.sort((a, b) => a.t0 - b.t0);
 }
 
-export const charOf = (p, s) => p.characters.find(c => c.id === s.ch) || { name: NONAME, color: '#9db4c9' };
+export const charOf = (p, s) => p.characters.find(c => c.id === s.ch) || { name: NONAME, color: GREY };
+/** Громкость фона с учётом выключателя «Фон / Музыка» */
+export const bgGain = p => p.mix.bgOn === false ? 0 : p.mix.bg;
 export const isDubbed = s => !!(s.dub && s.take);
 export const takeStart = s => s.t0 + s.take.offset;
 

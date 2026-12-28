@@ -54,12 +54,14 @@ public class DeviceTest {
         return new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
     }
 
-    /** Разбор прервали после первой минуты: второй запуск продолжает и ничего не теряет. */
+    /** Разбор прервали после первого куска: второй запуск продолжает и ничего не теряет. */
     @Test
     public void resumesAfterStop() throws Exception {
         File video = sample("resume/video.mp4"), dir = video.getParentFile();
         final Analyzer[] first = new Analyzer[1];
-        first[0] = new Analyzer(ctx, dir, video, 71.8, "auto", p -> first[0].stop());
+        first[0] = new Analyzer(ctx, dir, video, 71.8, "auto", p -> {
+            if (p > 0.35) first[0].stop();
+        });
         assertFalse(first[0].run());
         first[0].close();
         int half = json(new File(dir, "analysis.json")).getJSONArray("lines").length();
@@ -70,7 +72,7 @@ public class DeviceTest {
         JSONObject st = json(new File(dir, "analysis.json"));
         JSONArray lines = st.getJSONArray("lines");
         say("resume: lines " + half + " -> " + lines.length() + ", lang " + st.getString("lang") + ", tail " + (System.nanoTime() - t) / 1000000 + " ms");
-        assertTrue(half > 5 && lines.length() > half && lines.length() < 32);
+        assertTrue(half > 3 && lines.length() > half && lines.length() < 32);
         double prev = 0;
         for (int i = 0; i < lines.length(); i++) {
             double t0 = lines.getJSONObject(i).getDouble("t0");
@@ -108,12 +110,22 @@ public class DeviceTest {
             until(a, "главный экран", "document.querySelector('.new') && window.dublabImport", 60);
             long t = System.nanoTime();
             js(a, "dublabImport('test','Коза на крыше.mp4')");
-            until(a, "редактор", "!document.querySelector('#editor').hidden && document.querySelector('#sheet').hidden", 120);
-            say("editor in " + (System.nanoTime() - t) / 1000000 + " ms");
-            until(a, "первые реплики", "document.querySelectorAll('.ln').length > 5", 600);
-            say("first lines in " + (System.nanoTime() - t) / 1000000 + " ms");
-            until(a, "конец разбора", "document.querySelector('#job').hidden", 900);
-            say("done in " + (System.nanoTime() - t) / 1000000 + " ms");
+            until(a, "экран обработки", "!document.querySelector('#process').hidden", 30);
+            StringBuilder seen = new StringBuilder();
+            int last = -1;
+            for (int i = 0; i < 4000 && !"true".equals(js(a, "!document.querySelector('#editor').hidden")); i++) {
+                String v = js(a, "document.querySelector('#process').hidden ? -1 : (parseInt(document.querySelector('#pnum').textContent) || 0)");
+                int n = Integer.parseInt(v);
+                if (n >= 0) {
+                    assertTrue("процент не идёт назад: " + last + " -> " + n, n >= last);
+                    if (n / 10 != last / 10) seen.append(n).append(' ');
+                    last = n;
+                }
+                Thread.sleep(150);
+            }
+            say("percent " + seen + "last " + last + ", editor in " + (System.nanoTime() - t) / 1000000 + " ms");
+            assertTrue("редактор открылся на " + last + "%", last >= 99);
+            assertEquals("в редакторе сразу все реплики", "true", js(a, "document.querySelectorAll('.ln').length > 15"));
             Thread.sleep(2500);
 
             JSONObject p = json(new File(ctx.getFilesDir(), "projects/test/project.json"));
@@ -126,12 +138,20 @@ public class DeviceTest {
             assertTrue(p.getBoolean("stems"));
             assertTrue("" + count, count.containsKey("Тимур") && count.containsKey("Лина"));
 
-            js(a, "document.querySelector('.ln .body').click()");
-            until(a, "карточка реплики", "document.querySelector('.ln.on .btn.rec')", 10);
-            js(a, "document.querySelector('.ln.on .btn.rec').click()");
-            until(a, "запись", "/Записано/.test(document.querySelector('#booth .state')?.textContent)", 60);
-            js(a, "[...document.querySelectorAll('#booth .btn')].pop().click()");
-            Thread.sleep(1500);
+            js(a, "document.querySelector('#start').click()");
+            until(a, "меню героев", "document.querySelectorAll('.cast button').length === 3", 10);
+            js(a, "document.querySelectorAll('#sheet .seg button')[1].click()");
+            js(a, "document.querySelectorAll('.cast button')[1].click()");
+            say("menu: " + js(a, "document.querySelector('#sheet .btn.main').textContent"));
+            js(a, "document.querySelector('#sheet .btn.main').click()");
+            for (int i = 1; i <= 2; i++) {
+                js(a, "document.querySelector('.ctl .main').click()");
+                until(a, "запись " + i, "/Записано/.test(document.querySelector('#booth .state')?.textContent) && document.querySelector('.ctl .hot')", 60);
+                js(a, "document.querySelector('.ctl .hot').click()");
+                until(a, "следующая реплика", "document.querySelector('.cnt').textContent.startsWith('Реплика " + (i + 1) + " из')", 10);
+            }
+            js(a, "document.querySelector('#booth .hd .ico').click()");
+            Thread.sleep(1000);
             js(a, "document.querySelector('#m-dub').click(); document.querySelector('#play').click()");
             Thread.sleep(3000);
             String clock = js(a, "document.querySelector('#clock').textContent + ' playing=' + document.querySelector('#stage').classList.contains('playing') + ' stems=' + document.querySelector('#video').muted");

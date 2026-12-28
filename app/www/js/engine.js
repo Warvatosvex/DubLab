@@ -1,5 +1,5 @@
 // Воспроизведение. Часы — элемент <video>; остальное подстраивается под него.
-import { clips, muteIntervals } from './model.js';
+import { clips, muteIntervals, bgGain } from './model.js';
 import * as P from './platform.js';
 
 const AHEAD = 0.35, KEEP = 48;
@@ -64,7 +64,7 @@ export class Engine {
     const dub = this.mode === 'dub', split = dub && this.stems, cut = dub && this.isMuted(this.t);
     this.v.muted = split;
     this.v.volume = cut && !split ? this.p.mix.duck : 1;
-    this.bg.volume = Math.min(1, this.p.mix.bg); this.voc.volume = cut ? 0 : 1;
+    this.bg.volume = Math.min(1, bgGain(this.p)); this.voc.volume = cut ? 0 : 1;
   }
   sync(force) {
     const run = this.playing && !this.silent && this.mode === 'dub' && this.stems && !this.v.seeking;

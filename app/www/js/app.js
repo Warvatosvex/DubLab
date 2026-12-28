@@ -6,9 +6,9 @@ import { Engine } from './engine.js';
 import { Timeline } from './timeline.js';
 import { Recorder } from './recorder.js';
 import { Booth, saveTake } from './booth.js';
-import { importVideo, peaksFrom, makeThumb } from './media.js';
+import { importVideo, peaksFrom, thumbOf } from './media.js';
 import { parseSubtitles, decodeText } from './subtitles.js';
-import { readAnalysis, mergeAnalysis } from './analysis.js';
+import { readAnalysis, applyAnalysis, upgrade, VERSION } from './analysis.js';
 import { buildMixdown } from './mixdown.js';
 
 const settings = { latency: 0, monitor: false, denoise: false };
@@ -31,6 +31,7 @@ function toast(text) {
 }
 function sheet(title, ...kids) {
   const box = h('div', { role: 'dialog', 'aria-label': title }, h('h2', {}, title), ...kids);
+  $('#toast').hidden = true;
   const s = $('#sheet'); s.replaceChildren(box); s.hidden = false; return box;
 }
 const closeSheet = () => { $('#sheet').hidden = true; $('#sheet').replaceChildren(); };
@@ -59,22 +60,23 @@ window.dublabBack = () => {
   if (!$('#sheet').hidden) { closeSheet(); return true; }
   if (!$('#booth').hidden) { booth.close(); return true; }
   if (aiming) { stopAim(); return true; }
-  if (p) { guard(goHome)(); return true; }
+  if (p || proc) { guard(goHome)(); return true; }
   return false;
 };
 
 // ---------- список проектов ----------
+const screen = name => { for (const x of ['home', 'process', 'editor']) $('#' + x).hidden = x !== name; };
+const runText = id => { const x = live.get(id); return x == null ? 'Обработка не закончена' : x >= 1 ? 'Почти готово, откройте' : `Анализирую видео · ${Math.round((0.08 + 0.86 * x) * 100)}%`; };
 async function goHome() {
-  engine.pause(); await save.flush(); p = null; sel = filter = null;
-  video.removeAttribute('src'); video.load();
-  $('#editor').hidden = true; const home = $('#home'); home.hidden = false;
+  engine.pause(); await save.flush(); p = proc = null; sel = filter = null;
+  video.removeAttribute('src'); video.load(); const home = $('#home'); screen('home');
   const list = await M.loadIndex();
   const rows = await Promise.all(list.map(async x => {
     const u = await P.exists(`${M.dir(x.id)}/thumb.jpg`) ? await P.url(`${M.dir(x.id)}/thumb.jpg`, x.updated) : null;
     return h('div', { class: 'proj' },
       h('button', { onclick: guard(() => openProject(x.id)) }, u ? h('img', { src: u, alt: '' }) : h('div', { class: 'ph' }),
         h('div', { style: 'min-width:0' }, h('b', {}, x.name),
-          h('div', { class: 'dim small' }, x.run ? 'Реплики ещё распознаются' : `${fmt(x.duration)} · ${x.lines ? `озвучено ${x.dubbed} из ${x.lines}` : 'реплики не размечены'}`),
+          h('div', { class: 'dim small', 'data-run': x.run ? x.id : null }, x.run ? runText(x.id) : `${fmt(x.duration)} · ${x.lines ? x.dubbed ? `озвучено ${x.dubbed} из ${x.lines}` : plural(x.lines, 'реплика', 'реплики', 'реплик') : 'без реплик'}`),
           h('div', { class: 'names' }, x.names.map(([n, c]) => h('span', { style: `color:${c}` }, n))))),
       h('button', { class: 'ico', 'aria-label': 'Удалить проект', onclick: () => confirmSheet('Удалить проект?', `«${x.name}», все записи и копия видео внутри приложения. Исходный файл в телефоне останется.`, 'Удалить', async () => { toast('Удаляю'); await P.analyzeCancel(x.id); await M.deleteProject(x.id); await goHome(); }) },
         svg('M6 7h12M10 7V5h4v2M8 7l1 12h6l1-12')));
@@ -90,43 +92,120 @@ function svg(d) {
 }
 
 async function createProject() {
-  const id = uid(), src = `${M.dir(id)}/source`;
-  let say = null;
-  let f;
-  try { f = await P.pick(src, {
-    types: ['video/*', 'application/x-matroska', 'application/octet-stream'], accept: 'video/*,.mkv',
-    onProgress: x => (say ??= progressSheet('Готовлю видео'))('Копирую в приложение', x),
-  }); } catch (e) { closeSheet(); await P.remove(M.dir(id)).catch(() => {}); throw e; }
-  if (!f) { P.remove(M.dir(id)).catch(() => {}); return; }
-  await importProject(id, src, f.name, say);
-}
-async function importProject(id, src, fileName, say) {
-  say ??= progressSheet('Готовлю видео');
-  busy = 'import'; P.keepAwake(true);
+  const id = uid(), src = `${M.dir(id)}/source`; let f;
+  const drop = () => P.remove(M.dir(id)).catch(() => {});
   try {
-    const r = await importVideo(id, src, say);
-    const np = M.newProject(id, fileName.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || 'Без названия', r.duration);
-    np.video = r.video; np.hasAudio = r.hasAudio;
-    if (r.hasAudio) np.an = { status: 'run', n: 0, want: 'auto' };
-    await M.saveProject(np);
-  } catch (e) { await P.remove(M.dir(id)).catch(() => {}); throw e; }
-  finally { busy = null; closeSheet(); P.keepAwake(false); }
-  await openProject(id);
-  if (p.duration > 31 * 60) toast('Видео длиннее 30 минут. Всё будет работать, но распознавание и экспорт займут больше времени.');
-  $('#video').addEventListener('seeked', async () => { if (p?.id !== id) return; await makeThumb(video, id); if (p?.id === id && !engine.playing && !sel) engine.seek(0); }, { once: true });
-  engine.seek(Math.min(p.duration * 0.12, 60));
+    f = await P.pick(src, {
+      types: ['video/*', 'application/x-matroska', 'application/octet-stream'], accept: 'video/*,.mkv',
+      onProgress: x => { if (!proc) showProcess(id, 'Новое видео', true); proc.target = 0.04 * x; },
+    });
+  } catch (e) { await drop(); await goHome(); throw e; }
+  if (!f) { drop(); return; }
+  await importProject(id, src, f.name);
 }
+async function importProject(id, src, fileName) {
+  const name = fileName.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').trim() || 'Без названия';
+  showProcess(id, name, true); P.keepAwake(true); let q;
+  try {
+    const r = await importVideo(id, src, (text, x) => { proc.target = Math.max(proc.target, (text === 'Считаю волну' ? 0.06 : 0.04) + 0.02 * (x || 0)); });
+    q = M.newProject(id, name, r.duration);
+    q.video = r.video; q.hasAudio = r.hasAudio; q.ver = VERSION;
+    if (r.hasAudio) q.an = { status: 'run', n: 0, want: 'auto' };
+    await M.saveProject(q);
+  } catch (e) { busy = null; await P.remove(M.dir(id)).catch(() => {}); await goHome(); throw e; }
+  finally { busy = null; }
+  thumbOf(await P.url(q.video), id, Math.min(q.duration * 0.12, 60)).then(showThumb);
+  await (q.hasAudio ? runProcess(q) : openEditor(q));
+}
+
+// ---------- экран обработки: одна полоса от 0 до 100% ----------
+let proc = null;         // { id, target, shown, began, base } пока видео не готово
+const live = new Map();  // доля разбора по сериям, в том числе тем, что идут в фоне
+function showProcess(id, name, importing) {
+  if (proc?.id !== id) proc = { id, target: 0, shown: 0, began: performance.now(), base: 0 };
+  busy = importing ? 'import' : null;
+  $('#pname').textContent = name; $('#ptext').textContent = 'Анализирую видео…'; $('#pcancel').hidden = $('#pback').hidden = !!importing;
+  $('#pleft').textContent = importing ? '' : 'Можно свернуть приложение: работа не прервётся.';
+  screen('process');
+}
+async function showThumb() {
+  if (!proc) return;
+  const u = await P.exists(`${M.dir(proc.id)}/thumb.jpg`) && await P.url(`${M.dir(proc.id)}/thumb.jpg`, Date.now());
+  if (u && proc) $('#process').style.setProperty('--pic', `url("${u}")`);
+}
+function drawProcess(dt) {
+  proc.shown += Math.max(0, proc.target - proc.shown) * Math.min(1, dt * 3);
+  if (proc.target - proc.shown < 0.003) proc.shown = Math.max(proc.shown, proc.target);
+  const n = Math.min(100, Math.floor(proc.shown * 100 + 0.01));
+  if (n === proc.n) return; proc.n = n;
+  $('#pnum').textContent = n + '%'; $('#pnum').setAttribute('aria-valuenow', n); $('#pbar').style.width = proc.shown * 100 + '%';
+  const sec = (performance.now() - proc.began) / 1000, gone = proc.target - proc.base;
+  if (!busy && sec > 12 && gone > 0.05) {
+    const left = (1 - proc.target) * sec / gone;
+    $('#pleft').textContent = (left < 50 ? 'Осталось меньше минуты.' : `Осталось примерно ${Math.ceil(left / 60)} мин.`) + ' Можно свернуть приложение.';
+  }
+}
+/** Разбор на устройстве. Редактор откроется, только когда готово всё. */
+async function runProcess(q) {
+  $('#process').style.removeProperty('--pic'); showProcess(q.id, q.name); showThumb(); P.keepAwake(true);
+  const mine = proc; mine.q = q; q.an.status = 'run';
+  mine.target = Math.max(mine.target, 0.08 + 0.86 * (live.get(q.id) || 0));
+  if (live.has(q.id)) mine.shown = Math.max(mine.shown, mine.target - 0.01); // вернулись: процент не начинается с нуля
+  mine.began = performance.now(); mine.base = mine.target;
+  if (!P.isNative) return byPauses(q); // в браузере моделей нет
+  const st = await readAnalysis(q.id);
+  if (st?.done) return finishProcess(mine, st);
+  await P.analyze(q.id, M.dir(q.id), q.video, q.duration, q.an.want || 'auto');
+}
+P.listenAnalysis(e => {
+  if (e.status === 'run' || e.status === 'done') live.set(e.id, e.p); else live.delete(e.id);
+  const row = $(`[data-run="${e.id}"]`); if (row) row.textContent = runText(e.id);
+  const mine = proc; if (!mine?.q || mine.id !== e.id) return;
+  if (e.status === 'run') mine.target = Math.max(mine.target, 0.08 + 0.86 * e.p);
+  else if (e.status === 'done') readAnalysis(e.id).then(st => finishProcess(mine, st)).catch(fail);
+  else if (e.status === 'error') guard(processFailed)(mine, e.error);
+});
+async function finishProcess(mine, st) {
+  if (mine.finishing) return; mine.finishing = true;
+  const q = mine.q, d = M.dir(q.id); mine.target = Math.max(mine.target, 0.94);
+  for (const k of ['bg', 'vocals']) { await peaksFrom(`${d}/${k}.m4a`, `${d}/peaks-${k}.bin`, q.duration); mine.target = Math.max(mine.target, k === 'bg' ? 0.965 : 0.985); }
+  applyAnalysis(q, st); q.an.status = 'done'; q.stems = true;
+  await M.saveProject(q); live.delete(q.id);
+  await finale(mine, q.segs.length ? '' : 'Речи в видео не нашлось. Реплики можно добавить вручную.');
+}
+async function finale(mine, note) {
+  mine.target = 1;
+  for (let i = 0; i < 40 && proc === mine && mine.shown < 0.999; i++) await new Promise(r => setTimeout(r, 50));
+  if (proc !== mine) return; // ушли к списку: серия откроется готовой
+  await openEditor(mine.q); if (note) toast(note);
+}
+async function processFailed(mine, error) {
+  console.error(error); const q = mine.q, st = await readAnalysis(q.id);
+  q.an.error = error;
+  if (st?.lines?.length) { applyAnalysis(q, st); q.an.status = 'error'; await M.saveProject(q); return finale(mine, `Видео обработано не до конца: ${error}. Повторить можно, нажав на название.`); }
+  return byPauses(q, `Распознать речь не вышло: ${error}. Реплики нарезаны по паузам, текст можно вписать.`);
+}
+async function byPauses(q, note = 'Реплики нарезаны по паузам: распознавание работает только в приложении.') {
+  const b = await P.read(`${M.dir(q.id)}/peaks-mix.bin`);
+  M.setLines(q, b ? splitByPauses(new Uint8Array(b)) : []); q.an.status = 'error'; await M.saveProject(q);
+  if (proc?.q === q) await finale(proc, note);
+}
+$('#pback').onclick = () => window.dublabBack();
+$('#pcancel').onclick = () => confirmSheet('Отменить обработку?', 'Видео удалится из приложения. Исходный файл в телефоне останется.', 'Отменить', async () => {
+  const id = proc.id; await goHome(); toast('Отменяю'); await P.analyzeCancel(id); live.delete(id); await M.deleteProject(id); await goHome();
+});
 
 // ---------- редактор ----------
 async function openProject(id) {
-  p = await M.loadProject(id); filter = sel = null; engine.mode = 'orig';
-  $('#home').hidden = true; $('#editor').hidden = false;
+  const q = await M.loadProject(id);
+  if (q.hasAudio && ((!q.an && !q.segs.length) || ['run', 'stopped'].includes(q.an?.status))) { q.an ??= { n: 0, want: 'auto' }; return runProcess(q); }
+  if (await upgrade(q)) await M.saveProject(q);
+  await openEditor(q);
+}
+async function openEditor(q) {
+  proc = null; p = q; filter = sel = null; engine.mode = 'orig'; P.keepAwake(false);
   $('#title').textContent = p.name;
-  await loadPeaks(); progress = 0; stemsReady = false;
-  await reload(); setMode('orig');
-  // Проект без реплик и без следов разбора: видео открыли в старой версии приложения.
-  if (p.hasAudio && !p.an && !p.segs.length) p.an = { status: 'run', n: 0, want: 'auto' };
-  if (p.an?.status === 'run') await startAnalysis();
+  await loadPeaks(); screen('editor'); $('#work').scrollTop = 0; await reload(); setMode('orig'); engine.seek(0);
 }
 async function loadPeaks() {
   peaks = {};
@@ -142,75 +221,58 @@ async function reload() {
 }
 /** После правки данных */
 function touched() { engine.refresh(); timeline.changed(); save(); }
-function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderJob(); renderQuick(); lastNow = null; }
+function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderLanes(); lastNow = null; }
+function renderLanes() {
+  const on = p.stems && p.mix.bgOn !== false, b = $('#bgsw');
+  b.setAttribute('aria-checked', String(on)); b.disabled = !p.stems;
+}
+function toggleBg(on = p.mix.bgOn === false) { p.mix.bgOn = on; touched(); renderLanes(); }
 
 const visible = () => filter ? p.segs.filter(s => s.ch === filter) : p.segs;
 
 function renderChips() {
   const n = new Map(); for (const s of p.segs) n.set(s.ch, (n.get(s.ch) || 0) + 1);
-  const cs = p.characters.filter(c => n.has(c.id)).sort((a, b) => n.get(b.id) - n.get(a.id));
+  const cs = p.characters.filter(c => n.has(c.id)).sort(byLines(n));
   const nav = $('#chips'); nav.hidden = !p.segs.length;
   const x = nav.scrollLeft;
   nav.replaceChildren(
     h('button', { class: 'chip all', 'aria-pressed': String(!filter), onclick: () => { filter = null; render(); } }, 'Все', h('i', {}, p.segs.length)),
-    ...cs.map(c => h('button', { class: 'chip', style: `--c:${c.color}`, 'aria-pressed': String(filter === c.id), onclick: () => { if (filter === c.id) nameSheet(c); else { filter = c.id; render(); } } },
+    ...cs.map(c => h('button', { class: 'chip', style: `--c:${c.color}`, 'aria-pressed': String(filter === c.id), onclick: () => { if (filter === c.id) (c.name === M.NONAME ? namelessSheet() : nameSheet(c)); else { filter = c.id; render(); } } },
       c.name, h('i', {}, n.get(c.id)), filter === c.id && svg('M5 19l1-4L16 5l3 3L9 18z'))));
   nav.scrollLeft = x;
 }
 
+const byLines = n => (a, b) => (a.name === M.NONAME) - (b.name === M.NONAME) || n.get(b.id) - n.get(a.id);
+
 function renderHead() {
   const v = visible(), on = v.filter(s => s.dub).length, done = v.filter(M.isDubbed).length, box = $('#listhead');
-  box.hidden = !p.segs.length;
-  const c = filter && p.characters.find(x => x.id === filter);
-  const all = h('input', { type: 'checkbox', checked: on === v.length && on > 0, onchange: e => { for (const s of v) s.dub = e.target.checked; touched(); renderHead(); renderLines(); } });
+  box.hidden = $('#go').hidden = !p.segs.length;
+  const all = h('input', { type: 'checkbox', checked: on === v.length && on > 0, 'aria-label': 'Отметить все', onchange: e => { for (const s of v) s.dub = e.target.checked; touched(); renderLines(); } });
   all.indeterminate = on > 0 && on < v.length;
-  box.replaceChildren(h('label', {}, all, h('span', {}, on ? `Готово ${done} из ${on}` : `Отметить все (${v.length})`)),
-    h('button', { class: 'btn small main', onclick: guard(recordAll) }, c ? `Озвучить: ${c.name}` : 'Озвучить подряд'));
+  box.replaceChildren(h('label', {}, all, h('span', {}, on === v.length ? 'Озвучиваю все реплики' : `Озвучиваю ${on} из ${v.length}`)), h('span', { class: 'dim small num' }, `записано ${done}`));
 }
-
 function renderLines() {
-  renderHead();
-  const box = $('#lines');
-  if (!p.segs.length) {
-    box.replaceChildren(h('div', { class: 'note', style: 'margin:6px 0' },
-      h('p', { class: 'dim' }, p.an?.status === 'run' ? 'Первые реплики появятся здесь через минуту-другую. Видео и волну уже можно смотреть.' : p.hasAudio ? 'Речи в видео не нашлось.' : 'В этом видео нет звука.'),
-      p.an?.status !== 'run' && btn('Добавить реплику у курсора', addLine)));
-    return;
-  }
-  box.replaceChildren(...visible().map(lineEl), btn('Добавить реплику у курсора', addLine, 'wide'));
+  renderHead(); const box = $('#lines');
+  box.replaceChildren(...(p.segs.length ? visible().map(lineEl) : [h('p', { class: 'dim empty' }, p.hasAudio ? 'Речи в видео не нашлось.' : 'В этом видео нет звука.')]), btn('Добавить реплику у курсора', addLine, 'wide'));
 }
 function lineEl(s) {
-  const c = M.charOf(p, s), on = s.id === sel;
-  const el = h('div', { class: 'ln' + (on ? ' on' : ''), id: 'l-' + s.id, style: `--c:${c.color}` },
-    h('div', { class: 'top' },
-      h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: s.dub, 'aria-label': 'Переозвучить эту реплику', onchange: e => { s.dub = e.target.checked; touched(); renderHead(); refreshLine(s); } })),
-      h('button', { class: 'body', 'aria-expanded': String(on), onclick: () => { select(s.id === sel ? null : s.id); if (sel) { engine.pause(); engine.seek(s.t0); } } },
-        h('span', { class: 'who' }, c.name), h('span', { class: 'tm' }, `${fmt(s.t0, true)} · ${(s.t1 - s.t0).toFixed(1)} с`),
-        s.take && h('span', { class: 'ok' }, s.dub ? 'записано' : 'запись выключена'),
-        h('span', { class: 'tx' + (s.text ? '' : ' none') }, s.text || 'Без текста'))));
-  if (on) el.append(h('div', { class: 'acts' },
-    btn(s.take ? 'Записать заново' : 'Записать', () => record([s]), 'rec'),
-    btn('Прослушать оригинал', () => listen(s, 'orig')),
-    Object.assign(btn('Прослушать мою', () => listen(s, 'dub')), { disabled: !s.take }),
-    btn('Ещё', () => lineSheet(s))));
-  return el;
+  const c = M.charOf(p, s);
+  return h('div', { class: 'ln' + (s.id === sel ? ' on' : ''), id: 'l-' + s.id, style: `--c:${c.color}` },
+    h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: s.dub, 'aria-label': 'Переозвучить эту реплику', onchange: e => { s.dub = e.target.checked; touched(); renderHead(); } })),
+    h('button', { class: 'body', onclick: () => { engine.pause(); engine.seek(s.t0 + 0.05); select(s.id); lineSheet(s); } },
+      h('span', { class: 'meta' }, h('b', { class: 'who' }, c.name), h('span', {}, fmt(s.t0)), s.take && h('span', { class: 'ok' }, 'записано')),
+      h('span', { class: 'tx' + (s.text ? '' : ' none') }, s.text || 'Без текста')));
 }
 function refreshLine(s) { const el = $('#l-' + s.id); if (el) el.replaceWith(lineEl(s)); }
 
-function select(id, scroll) {
+function select(id) {
   const old = sel; sel = id; timeline.sel = id; timeline.selSfx = null; timeline.changed();
-  for (const x of [old, id]) { const s = x && p.segs.find(q => q.id === x); if (s) refreshLine(s); }
-  renderQuick();
-  if (id && scroll) {
-    // Прокручиваем так, чтобы волны над списком не ушли с экрана.
-    const el = $('#l-' + id), w = $('#work');
-    if (el) { const y = el.offsetTop - w.clientHeight + el.offsetHeight + 12; if (y > w.scrollTop) w.scrollTop = y; }
-  }
+  $('#l-' + old)?.classList.remove('on'); $('#l-' + id)?.classList.add('on');
 }
 function listen(s, mode) {
   setMode(mode);
   const end = mode === 'dub' && s.take ? Math.max(s.t1, M.takeStart(s) + s.take.dur) : s.t1;
-  if (mode === 'dub' && !s.dub) { s.dub = true; touched(); refreshLine(s); }
+  if (mode === 'dub' && !s.dub) { s.dub = true; touched(); refreshLine(s); renderHead(); }
   engine.seek(Math.max(0, mode === 'dub' ? Math.min(s.t0, M.takeStart(s)) - 0.15 : s.t0 - 0.05));
   return engine.play(end + 0.1, () => setTimeout(() => p && !engine.playing && engine.seek(s.t0), 50));
 }
@@ -220,29 +282,67 @@ function addLine() {
   p.segs.push(s); p.segs.sort((a, b) => a.t0 - b.t0); sel = s.id; touched(); render(); lineSheet(s);
 }
 
+
 // ---------- запись ----------
 const booth = new Booth($('#booth'), {
-  engine, getProject: () => p, settings, toast,
-  onTake: async (s, take) => { await putTake(s, take); },
-  onClose: () => { $('#work').hidden = false; $('#transport').hidden = false; setMode('dub'); const s = p?.segs.find(q => q.id === booth.seg.id); render(); if (s) { engine.seek(s.t0); select(s.id, true); } },
+  engine, getProject: () => p, settings, toast, onTake: putTake,
+  speech: () => peaks.vocals || peaks.mix, takePeaks: s => timeline.cb.takePeaks(s),
+  onClose: s => leaveBooth(s), onFinish: s => { leaveBooth(s); finishedSheet(); },
 });
+function leaveBooth(s) {
+  $('#editor').classList.remove('dubbing'); setMode('dub'); render(); timeline.resize();
+  if (s && p.segs.includes(s)) { engine.seek(s.t0); select(s.id); $('#l-' + s.id)?.scrollIntoView({ block: 'center' }); }
+}
 async function putTake(s, take) {
   const old = s.take; if (old) take.gain = old.gain;
   s.take = take; s.dub = true; timeline.takePeaks.delete(s.id); touched();
   await save.flush();
   if (old) { engine.forget(old.path); P.remove(old.path).catch(() => {}); }
 }
-async function record(list) {
+function record(list, i = 0) {
   if (!list.length) return;
-  booth.r = recorder.r;
-  if (await booth.open(list)) { $('#work').hidden = true; $('#transport').hidden = true; }
+  booth.r = recorder.r; closeSheet(); $('#editor').classList.add('dubbing'); booth.open(list, i);
 }
-function recordAll() {
-  const v = visible(); let marked = v.filter(s => s.dub);
-  if (!marked.length) { for (const s of v) s.dub = true; touched(); marked = v; }
-  const left = marked.filter(s => !s.take);
-  if (!left.length) return confirmSheet('Всё уже записано', 'Пройти отмеченные реплики ещё раз? Старая запись заменится только там, где вы запишете новую.', 'Пройти заново', () => record(marked), 'main');
-  return record(left);
+
+// ---------- кого озвучиваем ----------
+function startSheet() {
+  engine.pause();
+  const n = new Map(), done = new Map(); for (const s of p.segs) if (s.dub) { n.set(s.ch, (n.get(s.ch) || 0) + 1); if (s.take) done.set(s.ch, (done.get(s.ch) || 0) + 1); }
+  const cs = p.characters.filter(c => n.has(c.id)).sort(byLines(n));
+  if (!cs.length) return toast('Все галочки сняты. Отметьте реплики, которые хотите озвучить.');
+  const st = p.setup ??= { mode: 'one', ids: [] };
+  st.ids = st.ids.filter(id => n.has(id)); if (filter && n.has(filter) && st.mode === 'one') st.ids = [filter]; if (!st.ids.length) st.ids = [cs[0].id];
+  const pickMode = m => { st.mode = m; if (m === 'one') st.ids = st.ids.slice(0, 1); draw(); };
+  const tap = id => {
+    if (st.mode === 'one') st.ids = [id];
+    else if (!st.ids.includes(id)) st.ids.push(id);
+    else if (st.ids.length > 1) st.ids = st.ids.filter(x => x !== id);
+    draw();
+  };
+  const draw = () => {
+    const many = st.mode === 'many', queue = p.segs.filter(s => s.dub && st.ids.includes(s.ch)), left = queue.filter(s => !s.take).length;
+    const y = $('#sheet > div')?.scrollTop;
+    sheet('Кого озвучиваем?',
+      h('div', { class: 'seg', role: 'group' }, h('button', { 'aria-pressed': String(!many), onclick: () => pickMode('one') }, 'Один персонаж'), h('button', { 'aria-pressed': String(many), onclick: () => pickMode('many') }, 'Несколько')),
+      h('p', { class: 'dim small' }, many ? 'Отметьте героев. Их реплики пойдут подряд, как в серии.' : 'Реплики героя пойдут строго по очереди.'),
+      h('div', { class: 'cast' }, cs.map(c => {
+        const on = st.ids.includes(c.id), nn = c.name === M.NONAME;
+        return h('button', { style: `--c:${c.color}`, role: many ? 'checkbox' : 'radio', 'aria-checked': String(on), onclick: () => tap(c.id) },
+          h('span', { class: 'ava' }, nn ? '?' : c.name[0]), h('span', { class: 'nm' }, h('b', {}, c.name), h('span', { class: 'dim small' }, plural(n.get(c.id), 'реплика', 'реплики', 'реплик') + (done.get(c.id) ? ` · готово ${done.get(c.id)}` : ''))), h('i', { class: many ? 'box2' : 'dot' }));
+      })),
+      cs.some(c => c.name === M.NONAME) && btn('Назвать тех, кто без имени', namelessSheet, 'wide small'),
+      h('button', { class: 'switch', role: 'switch', disabled: !p.stems, 'aria-checked': String(p.stems && p.mix.bgOn !== false), onclick: () => { toggleBg(); draw(); } },
+        h('span', { class: 'nm' }, h('b', {}, 'Звуки и музыка оригинала'), h('span', { class: 'dim small' }, p.stems ? 'Шаги, взрывы, полёты, музыка' : 'Фон в этом видео не отделён от речи')), h('i')),
+      btn(left ? `${left < queue.length ? 'Продолжить' : 'Начать'} · ${plural(left, 'реплика', 'реплики', 'реплик')}` : 'Пройти ещё раз', () => { save(); record(queue, Math.max(0, queue.findIndex(s => !s.take))); }, 'main wide'));
+    if (y) $('#sheet > div').scrollTop = y;
+  };
+  draw();
+}
+function finishedSheet() {
+  const left = p.segs.filter(s => s.dub && !s.take).length;
+  sheet('Реплики пройдены', h('p', { class: 'dim' }, left ? `В серии ещё не записано: ${plural(left, 'реплика', 'реплики', 'реплик')}. Там останется оригинальный голос.` : 'Записано всё, что вы отметили.'),
+    btn('Посмотреть с начала', () => { closeSheet(); setMode('dub'); engine.seek(0); return engine.play(); }, 'wide'),
+    left > 0 && btn('Озвучить других', startSheet, 'wide'), btn('Экспорт в MP4', exportSheet, 'main wide'));
 }
 
 /** Аудиофайл → Float32 моно или стерео */
@@ -262,34 +362,75 @@ async function importTake(s) {
 
 // ---------- панели реплики и имени ----------
 function lineSheet(s) {
-  const edit = f => { f(); touched(); };
+  const c = M.charOf(p, s);
   sheet('Реплика',
-    h('label', { class: 'field' }, 'Текст', h('textarea', { value: s.text, oninput: e => { s.text = e.target.value; save(); } })),
-    h('label', { class: 'field' }, 'Кто говорит', charSelect(s)),
+    h('div', { class: 'rowline', style: `--c:${c.color}` }, h('button', { class: 'chip', 'aria-label': 'Сменить имя', onclick: () => whoSheet(s) }, c.name, svg('M5 19l1-4L16 5l3 3L9 18z')), h('span', { class: 'dim small num' }, `${fmt(s.t0, true)} · ${(s.t1 - s.t0).toFixed(1)} с`)),
+    h('div', { class: 'field' }, h('textarea', { value: s.text, placeholder: 'Текст реплики', 'aria-label': 'Текст реплики', oninput: e => {
+      s.text = e.target.value; save(); const t = $(`#l-${s.id} .tx`); if (t) { t.textContent = s.text || 'Без текста'; t.classList.toggle('none', !s.text); }
+    } })),
+    h('div', { class: 'two' }, btn('Оригинал', () => listen(s, 'orig')), Object.assign(btn('Моя запись', () => listen(s, 'dub')), { disabled: !s.take })),
+    btn(s.take ? 'Записать заново' : 'Записать', () => { s.dub = true; record([s]); }, 'rec wide'),
+    btn('Точная настройка', () => tuneSheet(s), 'wide quiet'));
+}
+function tuneSheet(s) {
+  const edit = f => { f(); touched(); };
+  sheet('Точная настройка',
     h('div', { class: 'two' }, timeField('Начало', s.t0, v => edit(() => { const d = v - s.t0; s.t0 = clamp(v, 0, s.t1 - 0.2); if (s.take) s.take.offset -= d; p.segs.sort((a, b) => a.t0 - b.t0); })), timeField('Конец', s.t1, v => edit(() => { s.t1 = clamp(v, s.t0 + 0.2, p.duration); }))),
     s.take && range('Сдвиг моей записи', -1.5, 1.5, 0.02, s.take.offset, v => (v > 0 ? '+' : '') + v.toFixed(2) + ' с', v => edit(() => { s.take.offset = v; })),
     s.take && range('Громкость моей записи', 0, 2, 0.05, s.take.gain, pct, v => edit(() => { s.take.gain = v; })),
-    btn('Указать говорящего в кадре', () => { closeSheet(); startAim(s); }, 'wide'),
+    btn('Показать говорящего в кадре', () => { closeSheet(); startAim(s); }, 'wide'),
     btn('Взять запись из файла', () => importTake(s), 'wide'),
-    h('div', { class: 'two' },
-      s.take ? btn('Удалить запись', () => { const t = s.take; s.take = null; touched(); closeSheet(); render(); return P.remove(t.path); }) : h('span'),
-      btn('Удалить реплику', () => confirmSheet('Удалить реплику?', 'В озвучке на этом месте останется оригинальный звук.', 'Удалить', async () => { p.segs = p.segs.filter(q => q !== s); if (s.take) await P.remove(s.take.path); sel = null; touched(); render(); }))),
+    s.take && btn('Удалить запись', () => { const t = s.take; s.take = null; touched(); closeSheet(); render(); return P.remove(t.path); }, 'wide'),
+    btn('Удалить реплику', () => confirmSheet('Удалить реплику?', 'В озвучке на этом месте останется оригинальный звук.', 'Удалить', async () => { p.segs = p.segs.filter(q => q !== s); if (s.take) await P.remove(s.take.path); sel = null; touched(); render(); }), 'wide'),
     btn('Готово', () => { closeSheet(); render(); }, 'main wide'));
 }
 const timeField = (label, v, on) => h('label', { class: 'field' }, label + ', сек', h('input', { type: 'number', inputmode: 'decimal', step: 0.1, min: 0, value: v.toFixed(2), onchange: e => { const x = parseFloat(e.target.value); if (isFinite(x)) on(x); } }));
-function charSelect(s) {
-  return h('select', { onchange: e => {
-    if (e.target.value === '+') { const c = M.addCharacter(p, 'Новый герой', 'вручную'); s.ch = c.id; s.who = true; touched(); nameSheet(c); } else { s.ch = e.target.value; s.who = true; touched(); }
-  } }, p.characters.map(c => h('option', { value: c.id, selected: c.id === s.ch }, c.name)), h('option', { value: '+' }, 'Добавить героя…'));
+/** Имена, которые стоит предложить: герои сериала и те, кого называют в репликах */
+const nameHints = () => {
+  // «Степан», «Степану» и «Дед Степан» — одно имя: сравниваем по основе слова.
+  const root = w => w.toLowerCase().slice(0, Math.max(3, Math.min(5, w.length - 1))), seen = new Set(p.characters.map(c => root(c.name.split(' ').pop())));
+  return [...(p.an?.cast || []), ...M.mentionedNames(p)].filter(w => !seen.has(root(w)) && seen.add(root(w))).slice(0, 8);
+};
+/** Реплики того же голоса: у безымянных по отпечатку, у названных — все реплики героя */
+const sameVoice = s => M.charOf(p, s).name === M.NONAME ? (s.v >= 0 ? p.segs.filter(x => x.ch === s.ch && x.v === s.v) : [s]) : p.segs.filter(x => x.ch === s.ch);
+
+function whoSheet(s, all = true) {
+  const c = M.charOf(p, s), group = sameVoice(s), list = all ? group : [s];
+  const input = h('input', { placeholder: 'Другое имя', maxLength: 40, autocapitalize: 'words', 'aria-label': 'Другое имя' });
+  const give = name => {
+    if (!name) return toast('Впишите имя');
+    const whole = c.name !== M.NONAME && list.length === p.segs.filter(x => x.ch === c.id).length, same = p.characters.find(x => x.name.toLowerCase() === name.toLowerCase());
+    if (whole && !same) { c.name = name; c.how = 'исправлено вручную'; for (const x of list) x.who = true; }
+    else { const t = same || M.addCharacter(p, name, 'вручную'); for (const x of list) { x.ch = t.id; x.who = true; } }
+    prune(); touched(); closeSheet(); render(); toast(`${name}: ${plural(list.length, 'реплика', 'реплики', 'реплик')}`);
+  };
+  sheet('Кто это говорит?',
+    h('p', { class: 'dim' }, s.text || `Реплика на ${fmt(s.t0, true)}`),
+    group.length > 1 && h('div', { class: 'seg', role: 'group' }, h('button', { 'aria-pressed': String(all), onclick: () => whoSheet(s, true) }, `Все реплики (${group.length})`), h('button', { 'aria-pressed': String(!all), onclick: () => whoSheet(s, false) }, 'Только эта')),
+    h('div', { class: 'sw' }, p.characters.filter(x => x.name !== M.NONAME).map(x => h('button', { class: 'chip', style: `--c:${x.color}`, 'aria-pressed': String(x === c), onclick: () => give(x.name) }, x.name)),
+      nameHints().map(t => h('button', { class: 'chip all', onclick: () => give(t) }, t))),
+    h('div', { class: 'rowline field' }, input, btn('Назвать', () => give(input.value.trim()), 'main')),
+    c.name !== M.NONAME && btn('Цвет и объединение героев', () => nameSheet(c), 'wide quiet'));
 }
+/** Одна карточка на всех безымянных: послушать голос и назвать его одним касанием */
+function namelessSheet() {
+  const none = p.characters.find(c => c.name === M.NONAME), g = new Map();
+  for (const s of p.segs) if (s.ch === none?.id) { const k = s.v >= 0 ? s.v : 'x' + s.id; g.set(k, [...(g.get(k) || []), s]); }
+  const rows = [...g.values()].sort((a, b) => b.length - a.length);
+  sheet('Без имени', h('p', { class: 'dim' }, 'Программа не уверена, как зовут этих героев. Послушайте голос и назовите его: имя получат все его реплики.'),
+    ...rows.slice(0, 30).map(v => { const s = v.reduce((a, b) => b.t1 - b.t0 > a.t1 - a.t0 ? b : a);
+      return h('div', { class: 'voice' }, h('button', { class: 'ico', 'aria-label': 'Послушать', onclick: guard(() => engine.playing ? engine.pause() : listen(s, 'orig')) }, svg(ICON.play)), h('span', {}, h('span', { class: 'tx2' }, s.text || fmt(s.t0)), h('span', { class: 'dim small' }, plural(v.length, 'реплика', 'реплики', 'реплик'))), btn('Назвать', () => whoSheet(s), 'small')); }),
+    rows.length > 30 && h('p', { class: 'dim small' }, `И ещё ${rows.length - 30}. Они появятся здесь, когда назовёте первых.`));
+}
+const prune = () => { const u = new Set(p.segs.map(s => s.ch)); p.characters = p.characters.filter(c => u.has(c.id)); if (filter && !u.has(filter)) filter = null; };
 function nameSheet(c) {
   const input = h('input', { value: [M.NONAME, 'Новый герой'].includes(c.name) ? '' : c.name, placeholder: 'Имя', maxLength: 40, autocapitalize: 'words' });
-  const taken = new Set(p.characters.map(x => x.name)), hints = M.mentionedNames(p).filter(n => !taken.has(n));
-  const others = p.characters.filter(x => x !== c);
+  const hints = nameHints();
+  const others = p.characters.filter(x => x !== c && x.name !== M.NONAME);
   sheet('Персонаж',
     h('label', { class: 'field' }, 'Имя', input),
     c.how && h('p', { class: 'dim small' }, `Откуда имя: ${c.how}`),
-    hints.length > 0 && h('div', { class: 'field' }, 'Эти имена звучат в репликах', h('div', { class: 'sw' }, hints.map(n => h('button', { class: 'chip all', onclick: () => { input.value = n; } }, n)))),
+    hints.length > 0 && h('div', { class: 'field' }, 'Возможные имена', h('div', { class: 'sw' }, hints.map(n => h('button', { class: 'chip all', onclick: () => { input.value = n; } }, n)))),
     h('div', { class: 'field' }, 'Цвет', h('div', { class: 'sw' }, PALETTE.map(x => h('button', { style: `--c:${x}`, 'aria-label': 'Цвет ' + x, 'aria-pressed': String(x === c.color), onclick: e => { c.color = x; e.target.parentNode.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === e.target))); touched(); } })))),
     others.length > 0 && h('label', { class: 'field' }, 'Это тот же герой, что и…', h('select', { onchange: e => { if (e.target.value) merge(c, p.characters.find(x => x.id === e.target.value)); } }, h('option', { value: '' }, 'Не объединять'), others.map(x => h('option', { value: x.id }, x.name)))),
     btn('Сохранить', () => {
@@ -299,7 +440,6 @@ function nameSheet(c) {
 }
 function merge(a, b) {
   for (const s of p.segs) if (s.ch === a.id) { s.ch = b.id; s.who = true; }
-  b.auto = false;
   p.characters = p.characters.filter(x => x !== a); if (filter === a.id) filter = b.id;
   touched(); closeSheet(); render(); toast(`Реплики перенесены: ${b.name}`);
 }
@@ -313,7 +453,7 @@ function picture() {
   return { x: (W - w) / 2, y: (H - hh) / 2, w, h: hh };
 }
 function renderSpeakers(t) {
-  const now = []; for (const s of p.segs) { if (s.t0 > t) break; if (t <= s.t1) now.push(s); }
+  const now = []; for (const s of p.segs) { if (s.t0 > t) break; if (t <= s.t1 && M.charOf(p, s).name !== M.NONAME) now.push(s); }
   const key = now.map(s => s.id + (s.box || '') + M.charOf(p, s).name + M.charOf(p, s).color).join('|') + video.clientWidth + video.videoWidth;
   if (key === shownKey) return; shownKey = key;
   const r = picture(), tag = s => h('span', { class: 'badge', style: `--c:${M.charOf(p, s).color}` }, M.charOf(p, s).name);
@@ -340,77 +480,14 @@ function stopAim() { aiming = null; $('#stage').classList.remove('aim'); $('#aim
 }
 let swallow = false; // нажатие, которым ставили рамку, не должно запускать видео
 
-// ---------- разбор на устройстве ----------
-let progress = 0, stemsReady = false, merging = null;
-async function startAnalysis() {
-  p.an.status = 'run'; renderJob();
-  if (!P.isNative) return byPauses(); // в браузере моделей нет
-  P.listenAnalysis(onAnalysis);
-  await pull();
-  if (p?.an?.status === 'run') await P.analyze(p.id, M.dir(p.id), p.video, p.duration, p.an.want || 'auto');
-}
-/** Забрать готовые реплики из файла разбора */
-function pull() {
-  const mine = p;
-  return merging = (merging || Promise.resolve()).catch(() => {}).then(async () => {
-    const st = await readAnalysis(mine.id);
-    if (!st || p !== mine) return;
-    progress = st.progress || 0;
-    const first = !p.segs.length;
-    if (mergeAnalysis(p, st)) { touched(); refreshList(); }
-    renderJob();
-    if (first && p.segs.length && !sel) toast('Первые реплики готовы, можно озвучивать. Остальные появятся по ходу.');
-    if (st.done && p.an.status === 'run') await finishAnalysis();
-  });
-}
-/** Новые реплики не должны сбивать то, что человек делает прямо сейчас */
-function refreshList() {
-  if (!$('#booth').hidden) return;
-  const typing = document.activeElement?.closest?.('#quick');
-  renderChips(); renderLines(); timeline.changed(); if (!typing) renderQuick();
-}
-function onAnalysis(e) {
-  if (!p || e.id !== p.id) return;
-  if (e.status === 'run' || e.status === 'done') return pull().catch(fail);
-  if (e.status === 'error') { console.error(e.error); guard(analysisFailed)(e.error); }
-}
-async function finishAnalysis() {
-  const mine = p, d = M.dir(p.id);
-  progress = 0.98; renderJob('Рисую волны речи и фона');
-  for (const k of ['bg', 'vocals']) await peaksFrom(`${d}/${k}.m4a`, `${d}/peaks-${k}.bin`, mine.duration);
-  mine.an.status = 'done'; mine.stems = true;
-  await M.saveProject(mine);
-  if (p !== mine) return;
-  stemsReady = true; renderJob(); // подключим дорожки, когда плеер и запись свободны
-  if (!p.segs.length) return refreshList();
-  const lost = p.characters.filter(c => c.how === 'имя не прозвучало').length;
-  toast(`Готово: ${plural(p.segs.length, 'реплика', 'реплики', 'реплик')}.` + (lost ? ' Не все имена прозвучали. Нажмите на имя над волной, чтобы вписать.' : ''));
-}
-async function analysisFailed(error) {
-  p.an.status = 'error'; p.an.error = error; renderJob(); save();
-  if (!p.segs.length) return byPauses(`Распознать речь не вышло: ${error}. Реплики нарезаны по паузам, текст можно вписать.`);
-  toast(`Распознавание остановилось: ${error}. Готовые реплики сохранены, продолжить можно в меню проекта.`);
-}
-function byPauses(text) {
-  const list = peaks.mix ? splitByPauses(peaks.mix.levels[0]) : [];
-  if (p.an.status === 'run') p.an.status = 'done';
-  M.setLines(p, list); touched(); render();
-  if (list.length) toast(text || `Нарезано по паузам: ${plural(list.length, 'реплика', 'реплики', 'реплик')}. Нажмите на реплику, чтобы вписать текст и имя.`);
-}
-function renderJob(text) {
-  const b = $('#job'); b.hidden = p.an?.status !== 'run'; if (b.hidden) return;
-  b.replaceChildren(h('div', { class: 'rowline' }, h('span', { class: 'small' }, text || (progress ? `Распознаю речь и имена · ${Math.round(progress * 100)}%` : 'Готовлю распознавание')), btn('Стоп', stopAnalysis, 'small')),
-    h('div', { class: 'prog' }, h('i', { style: `width:${Math.max(3, progress * 100)}%` })));
-}
-async function stopAnalysis() {
-  toast('Останавливаю'); await P.analyzeCancel(p.id); p.an.status = 'stopped'; save(); renderJob(); renderLines();
-}
+// ---------- проект ----------
 function restartAnalysis(want) {
   const go = async () => {
-    closeSheet(); toast('Начинаю заново'); const d = M.dir(p.id);
-    await P.analyzeCancel(p.id); for (const f of ['analysis.json', 'takes']) await P.remove(`${d}/${f}`).catch(() => {});
-    p.segs = []; p.characters = []; filter = sel = null; progress = 0; p.an = { status: 'run', n: 0, want };
-    touched(); await save.flush(); render(); await startAnalysis();
+    const q = p, d = M.dir(q.id); closeSheet(); engine.pause(); await save.flush(); p = null;
+    showProcess(q.id, q.name); $('#ptext').textContent = 'Начинаю заново…';
+    await P.analyzeCancel(q.id); for (const f of ['analysis.json', 'takes', 'voc.pcm', 'bg.pcm']) await P.remove(`${d}/${f}`).catch(() => {});
+    q.segs = []; q.characters = []; q.setup = null; q.stems = false; q.an = { status: 'run', n: 0, want }; live.delete(q.id);
+    await M.saveProject(q); await runProcess(q);
   };
   return p.segs.some(s => s.take || s.who) ? confirmSheet('Распознать заново?', 'Реплики, правки и ваши записи к ним в этом проекте будут удалены.', 'Распознать', go) : go();
 }
@@ -420,7 +497,6 @@ async function importSubs() {
   const list = parseSubtitles(decodeText(await P.read(tmp))).filter(l => l.t0 < p.duration); await P.remove(tmp);
   if (!list.length) throw new Error('В файле не нашлось реплик с таймкодами. Нужен SRT или VTT.');
   const go = async () => {
-    await P.analyzeCancel(p.id); if (p.an) p.an.status = 'done';
     await P.remove(`${M.dir(p.id)}/takes`).catch(() => {}); M.setLines(p, list); filter = sel = null; touched(); await save.flush(); closeSheet(); render();
   };
   return p.segs.some(s => s.take) ? confirmSheet('Заменить реплики?', 'Текущие реплики и ваши записи к ним будут удалены.', 'Заменить', go) : go();
@@ -431,43 +507,15 @@ function projectSheet() {
   const lang = h('select', {}, langs.map(([v, t]) => h('option', { value: v, selected: v === (p.an?.want || 'auto') }, t)));
   sheet('Проект', h('label', { class: 'field' }, 'Название', name),
     p.hasAudio && P.isNative && h('label', { class: 'field' }, 'Язык речи в видео', lang),
-    p.hasAudio && P.isNative && ['stopped', 'error'].includes(p.an?.status) && btn('Продолжить распознавание', () => { closeSheet(); return startAnalysis(); }, 'wide'),
     p.hasAudio && P.isNative && btn('Распознать заново', () => restartAnalysis(lang.value), 'wide'),
     btn('Взять реплики из файла субтитров', importSubs, 'wide'),
     btn('Сохранить', () => { p.name = name.value.trim() || p.name; $('#title').textContent = p.name; save(); closeSheet(); }, 'main wide'));
 }
 
-// ---------- правка в одно касание под волной ----------
-function renderQuick() {
-  const q = $('#quick'), s = sel && p.segs.find(x => x.id === sel); q.hidden = !s; if (!s) return;
-  const c = M.charOf(p, s);
-  q.style.setProperty('--c', c.color);
-  q.replaceChildren(h('button', { class: 'nm', onclick: () => whoSheet(s) }, c.name),
-    h('textarea', { rows: 1, value: s.text, placeholder: 'Текст реплики', 'aria-label': 'Текст реплики', oninput: e => {
-      // Строку в списке меняем на месте: если её пересоздать, следующее касание по кнопке пропадёт.
-      s.text = e.target.value; save();
-      const t = $(`#l-${s.id} .tx`); if (t) { t.textContent = s.text || 'Без текста'; t.classList.toggle('none', !s.text); }
-    } }));
-}
-function whoSheet(s) {
-  const c = M.charOf(p, s), n = p.segs.filter(x => x.ch === s.ch).length;
-  const input = h('input', { value: '', placeholder: 'Новое имя', maxLength: 40, autocapitalize: 'words' });
-  const taken = new Set(p.characters.map(x => x.name)), hints = M.mentionedNames(p).filter(x => !taken.has(x));
-  const done = () => { touched(); closeSheet(); render(); };
-  const pick = x => { s.ch = x.id; s.who = true; done(); };
-  sheet('Кто говорит', h('p', { class: 'dim' }, s.text ? `«${s.text}»` : `Реплика на ${fmt(s.t0, true)}`),
-    h('div', { class: 'sw' }, p.characters.map(x => h('button', { class: 'chip who', style: `--c:${x.color}`, 'aria-pressed': String(x === c), onclick: () => pick(x) }, x.name))),
-    h('label', { class: 'field' }, 'Другое имя', input),
-    hints.length > 0 && h('div', { class: 'sw' }, hints.map(t => h('button', { class: 'chip all who', onclick: () => { input.value = t; } }, t))),
-    h('div', { class: 'two' },
-      btn('Только здесь', () => { const t = input.value.trim(); if (!t) return toast('Впишите имя'); pick(M.addCharacter(p, t, 'вручную')); }),
-      btn(`Везде (${n})`, () => { const t = input.value.trim(); if (!t) return toast('Впишите имя'); rename(c, t); }, 'main')),
-    btn('Цвет и объединение героев', () => nameSheet(c), 'wide'));
-}
 function rename(c, name) {
   const same = p.characters.find(x => x !== c && x.name.toLowerCase() === name.toLowerCase());
   if (same) return merge(c, same);
-  if (name !== c.name) { c.name = name; c.how = 'исправлено вручную'; c.auto = false; for (const s of p.segs) if (s.ch === c.id) s.who = true; }
+  if (name !== c.name) { c.name = name; c.how = 'исправлено вручную'; for (const s of p.segs) if (s.ch === c.id) s.who = true; }
   touched(); closeSheet(); render();
 }
 
@@ -477,7 +525,7 @@ function mixerSheet() {
   sheet('Громкость и эффекты',
     p.stems ? range('Фон: музыка и шумы', 0, 1.5, 0.05, p.mix.bg, pct, upd(v => { p.mix.bg = v; }))
       : range('Оригинал под моей репликой', 0, 1, 0.05, p.mix.duck, pct, upd(v => { p.mix.duck = v; })),
-    !p.stems && h('p', { class: 'dim small' }, p.an?.status === 'run' ? 'Фон ещё отделяется от речи. Когда закончится, музыка и шумы под вашей репликой останутся как были.' : 'Фон не отделён от речи, поэтому под вашей репликой приглушается весь звук.'),
+    !p.stems && h('p', { class: 'dim small' }, 'Фон не отделён от речи, поэтому под вашей репликой приглушается весь звук.'),
     range('Моя озвучка', 0, 2, 0.05, p.mix.voice, pct, upd(v => { p.mix.voice = v; })),
     h('b', {}, 'Свои эффекты'),
     ...p.sfx.map(f => h('div', { class: 'field' }, h('div', { class: 'rowline' }, h('span', { style: 'color:var(--text);font-size:16px' }, `${f.name} · ${fmt(f.t, true)}`),
@@ -493,7 +541,7 @@ async function addSfx() {
   const path = `${M.dir(p.id)}/sfx/${uid()}.wav`, ch = [a.buf.getChannelData(0)]; if (a.buf.numberOfChannels > 1) ch.push(a.buf.getChannelData(1));
   await P.write(path, encodeWav(ch, a.buf.sampleRate));
   const f = { id: uid(), name: a.name, path, t, dur: a.buf.duration, gain: 1 };
-  p.sfx.push(f); timeline.selSfx = f.id; touched(); closeSheet(); toast('Эффект добавлен. Потяните его по нижней дорожке, чтобы сдвинуть.');
+  p.sfx.push(f); timeline.selSfx = f.id; touched(); closeSheet(); toast('Эффект добавлен. Нажмите на него и потяните, чтобы сдвинуть.');
 }
 function settingsSheet() {
   const check = (k, t) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: settings[k], onchange: e => { settings[k] = e.target.checked; saveSettings(); } }), t);
@@ -511,7 +559,7 @@ async function exportSheet() {
   if (!done && !p.sfx.length) return toast('Пока нечего склеивать: запишите хотя бы одну реплику.');
   sheet('Экспорт в MP4',
     h('p', {}, `Ваших реплик: ${done}. ${p.sfx.length ? `Эффектов: ${p.sfx.length}. ` : ''}Картинка не пережимается, качество останется исходным.`),
-    miss > 0 && h('p', { class: 'dim' }, `Отмечены, но не записаны: ${miss}. Там останется оригинальный голос.`),
+    miss > 0 && h('p', { class: 'dim' }, `Без вашей записи: ${plural(miss, 'реплика', 'реплики', 'реплик')}. Там останется оригинальный голос.`),
     btn('Собрать видео', runExport, 'main wide'));
 }
 async function runExport() {
@@ -542,9 +590,9 @@ const timeline = new Timeline($('#wave'), $('#map'), {
     const pk = new Peaks(Uint8Array.from(atob(s.take.peaks), x => x.charCodeAt(0))); timeline.takePeaks.set(s.id, { path: s.take.path, pk }); return pk;
   },
   tap(hit, t) {
-    if (hit?.kind === 'name') { select(hit.seg.id); return whoSheet(hit.seg); }
+    if (hit?.kind === 'name') { engine.pause(); select(hit.seg.id); return whoSheet(hit.seg); }
     if (hit?.sfx) { select(null); timeline.selSfx = hit.sfx.id; timeline.changed(); return; }
-    if (hit?.seg) { if (filter && hit.seg.ch !== filter) { filter = null; render(); } select(hit.seg.id, true); } else if (sel) select(null);
+    if (hit?.seg) { if (filter && hit.seg.ch !== filter) { filter = null; render(); } engine.pause(); select(hit.seg.id); timeline.selSfx = null; engine.seek(t); return lineSheet(hit.seg); } else if (sel) select(null);
     timeline.selSfx = null; engine.seek(t); timeline.dirty = true;
   },
   edited(hit) { p.segs.sort((a, b) => a.t0 - b.t0); touched(); if (hit.seg) refreshLine(hit.seg); },
@@ -554,20 +602,22 @@ const toggle = guard(() => { if (swallow) { swallow = false; return; } if (aimin
 $('#play').onclick = $('#playbig').onclick = toggle;
 $('#m-orig').onclick = () => setMode('orig');
 $('#m-dub').onclick = () => { setMode('dub'); if (!p.segs.some(M.isDubbed) && !p.sfx.length) toast('Записей пока нет: звучит оригинал.'); };
-$('#zin').onclick = () => timeline.zoom(1.6); $('#zout').onclick = () => timeline.zoom(1 / 1.6);
+$('#start').onclick = startSheet;
+$('#bgsw').onclick = () => { toggleBg(); if (engine.mode === 'orig') toast(p.mix.bgOn ? 'Музыка и звуки включены в вашем дубляже.' : 'Музыка и звуки выключены в вашем дубляже.'); };
 $('#back').onclick = () => window.dublabBack();
 $('#mixer').onclick = mixerSheet; $('#export').onclick = guard(exportSheet);
 $('#title').onclick = projectSheet;
 document.addEventListener('visibilitychange', () => { if (document.hidden && p) { if (!$('#booth').hidden) booth.close(); engine.pause(); save.flush(); } });
 
 const ICON = { play: 'M8 5.5v13l11-6.5z', pause: 'M8 6v12M16 6v12' }; let lastPlay = null, lastNow = null;
+let before = 0;
 function loop(now) {
+  const dt = Math.min(0.1, (now - before) / 1000); before = now; if (proc) drawProcess(dt);
   if (p) {
-    engine.tick(now); booth.tick(); timeline.frame(now);
+    engine.tick(now); booth.tick(); if ($('#booth').hidden) timeline.frame(now);
     const t = engine.t; $('#clock').textContent = fmt(t, true);
     if (lastPlay !== engine.playing) { lastPlay = engine.playing; $('#play').replaceChildren(svg(lastPlay ? ICON.pause : ICON.play)); $('#stage').classList.toggle('playing', lastPlay); }
     renderSpeakers(t);
-    if (stemsReady && !engine.playing && $('#booth').hidden) { stemsReady = false; guard(async () => { const t0 = engine.t; await loadPeaks(); await reload(); engine.seek(t0); })(); }
     if (engine.playing) {
       const s = p.segs.find(q => t >= q.t0 && t <= q.t1);
       if (s?.id !== lastNow) { if (lastNow) $('#l-' + lastNow)?.classList.remove('now'); lastNow = s?.id ?? null; if (s) $('#l-' + s.id)?.classList.add('now'); }

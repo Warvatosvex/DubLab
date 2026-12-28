@@ -38,7 +38,7 @@ export function plural(n, one, few, many) {
   return `${n} ${a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many}`;
 }
 
-export const PALETTE = ['#4fb8ff', '#ffc24b', '#ff7a9c', '#6fdc8c', '#b79bff', '#ff9150', '#3fd9d0', '#e7e36a', '#f08be0', '#9db4c9'];
+export const PALETTE = ['#4fb8ff', '#ffc24b', '#ff7a9c', '#6fdc8c', '#b79bff', '#ff9150', '#3fd9d0', '#e7e36a', '#f08be0'];
 
 /** WAV 16 бит из Float32-каналов */
 export function encodeWav(channels, rate) {

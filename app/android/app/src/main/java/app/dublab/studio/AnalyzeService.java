@@ -31,6 +31,7 @@ public class AnalyzeService extends Service {
     private static AnalyzeService service;
     private static String current;
     private static boolean stopEarly;
+    private static int shown = -1;
     static volatile Events events;
 
     /** Поставить серию в очередь. Повторный вызов для той же серии безвреден. */
@@ -105,14 +106,17 @@ public class AnalyzeService extends Service {
     }
 
     private static synchronized void notifyProgress(double p) {
-        if (service != null) ((NotificationManager) service.getSystemService(NOTIFICATION_SERVICE)).notify(1, service.note((int) Math.round(p * 100)));
+        int percent = (int) Math.round(p * 100);
+        if (percent == shown) return; // система выбрасывает слишком частые уведомления
+        shown = percent;
+        if (service != null) ((NotificationManager) service.getSystemService(NOTIFICATION_SERVICE)).notify(1, service.note(percent));
     }
 
     private Notification note(int percent) {
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_note)
-            .setContentTitle("Разбираю реплики")
+            .setContentTitle("Анализирую видео")
             .setContentText(percent + "%")
             .setProgress(100, percent, percent == 0)
             .setContentIntent(open)

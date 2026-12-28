@@ -1,13 +1,14 @@
-// Волны на Canvas. Рисуется только видимое окно; курсор всегда по центру,
+// Волны на Canvas. Рисуется только видимое окно; курсор стоит на месте,
 // лента едет под ним: провёл пальцем — перемотал.
 import { clamp, fmt } from './util.js';
-import { charOf, isDubbed, takeStart } from './model.js';
+import { charOf, isDubbed, takeStart, bgGain, NONAME } from './model.js';
 
-const STEP = 3;                       // столбик 2 px + зазор
+const STEP = 3;                       // шаг огибающей, px
 const MIN = 0.12, MAX = 420;          // пикселей на секунду
-const LANES = { speech: [38, 54], dub: [97, 44], bg: [146, 28], sfx: [178, 24] };
-const NAME_Y = 21;                    // полоска имён над речью
-export const HEIGHT = 206;
+// Те же отступы стоят у подписей слева (#lanes в index.html)
+const LANES = { speech: [36, 44], dub: [86, 44], bg: [136, 32], sfx: [174, 32] };
+const NAME_Y = 17;                    // полоска имён над речью
+export const HEIGHT = 208;
 
 export class Timeline {
   constructor(canvas, map, cb) {
@@ -27,12 +28,13 @@ export class Timeline {
     const d = Math.min(2, devicePixelRatio || 1);
     this.w = this.c.clientWidth; this.mw = this.m.clientWidth; this.mh = this.m.clientHeight;
     if (!this.w) return;
+    this.ax = Math.round(this.w * 0.32); // курсор ближе к левому краю: важнее то, что впереди
     this.c.width = this.w * d; this.c.height = HEIGHT * d; this.g.setTransform(d, 0, 0, d, 0, 0);
     this.m.width = this.mw * d; this.m.height = this.mh * d; this.mg.setTransform(d, 0, 0, d, 0, 0);
     this.changed();
   }
-  x(t) { return (t - this.e.t) * this.pps + this.w / 2; }
-  time(x) { return this.e.t + (x - this.w / 2) / this.pps; }
+  x(t) { return (t - this.e.t) * this.pps + this.ax; }
+  time(x) { return this.e.t + (x - this.ax) / this.pps; }
 
   /** Первая реплика, которая может быть видна с момента t (список отсортирован по t0) */
   first(t) {
@@ -57,107 +59,89 @@ export class Timeline {
     this.draw(); this.drawMap();
   }
 
-  bars(peaks, t0, dur, lane, color, amp = 1, off = 0) {
-    const [y, hh] = lane, mid = y + hh / 2, dt = STEP / this.pps, g = this.g;
-    const k0 = Math.floor(Math.max(t0, this.time(0)) / dt), k1 = Math.ceil(Math.min(t0 + dur, this.time(this.w)) / dt);
-    let last = null;
-    for (let k = k0; k < k1; k++) {
-      const t = k * dt, v = peaks.max(t - off, t - off + dt), bh = Math.max(1.5, v * amp * (hh - 8));
-      const c = typeof color === 'function' ? color(t) : color;
-      if (c !== last) g.fillStyle = last = c;
-      g.fillRect(this.x(t), mid - bh / 2, 2, bh);
-    }
+  /** Гладкая волна: контур по сглаженной огибающей, симметричный относительно середины дорожки */
+  wave(peaks, t0, dur, lane, off = 0) {
+    const [y, hh] = lane, mid = y + hh / 2, dt = STEP / this.pps, g = this.g, half = hh / 2 - 5;
+    const k0 = Math.floor(Math.max(t0, this.time(-6)) / dt), k1 = Math.ceil(Math.min(t0 + dur, this.time(this.w + 6)) / dt);
+    if (k1 - k0 < 1) return false;
+    const v = []; for (let k = k0 - 1; k <= k1 + 1; k++) { const t = k * dt - off; v.push(t < -dt || t > dur + dt ? 0 : peaks.max(Math.max(0, t), Math.max(0, t) + dt)); }
+    const a = i => Math.max(0.8, (v[i - 1] + 2 * v[i] + v[i + 1]) / 4 * half);
+    const n = k1 - k0 + 1, x = i => this.x((k0 + i) * dt);
+    g.beginPath(); g.moveTo(x(0), mid);
+    for (let i = 0; i < n - 1; i++) g.quadraticCurveTo(x(i), mid - a(i + 1), (x(i) + x(i + 1)) / 2, mid - (a(i + 1) + a(i + 2)) / 2);
+    g.lineTo(x(n - 1), mid);
+    for (let i = n - 1; i > 0; i--) g.quadraticCurveTo(x(i), mid + a(i + 1), (x(i) + x(i - 1)) / 2, mid + (a(i + 1) + a(i)) / 2);
+    g.closePath(); return true;
   }
 
   draw() {
     const g = this.g, w = this.w, ta = this.time(0), tb = this.time(w), p = this.p;
     g.clearRect(0, 0, w, HEIGHT);
-    for (const k in LANES) { const [y, hh] = LANES[k]; g.fillStyle = '#1b1e24'; g.fillRect(Math.max(0, this.x(0)), y, Math.min(w, this.x(p.duration)) - Math.max(0, this.x(0)), hh); }
+    const xa = Math.max(-10, this.x(0)), xb = Math.min(w + 10, this.x(p.duration));
+    for (const k in LANES) { const [y, hh] = LANES[k]; g.fillStyle = '#1d2027'; this.rect(xa, y, xb - xa, hh, 8); g.fill(); }
     this.ruler(ta, tb);
 
     const vis = [];
     for (let i = this.first(ta); i < p.segs.length && p.segs[i].t0 < tb; i++) if (p.segs[i].t1 > ta || isDubbed(p.segs[i])) vis.push(p.segs[i]);
+    const faded = s => this.filter && this.filter !== s.ch;
 
-    // Речь: подложки реплик, затем столбики в цвет говорящего
+    // Оригинал: подложки реплик, затем волна в цвет говорящего
     const [sy, sh] = LANES.speech;
     for (const s of vis) {
-      const c = charOf(p, s).color, x0 = this.x(s.t0), ww = Math.max(2, (s.t1 - s.t0) * this.pps), on = s.id === this.sel;
-      g.globalAlpha = (this.filter && this.filter !== s.ch ? 0.06 : 0.16) + (on ? 0.14 : 0);
-      g.fillStyle = c; this.rect(x0, sy, ww, sh, 5); g.fill();
-      if (on) { g.globalAlpha = 1; g.strokeStyle = c; g.lineWidth = 1.5; g.stroke(); }
+      const on = s.id === this.sel, ww = Math.max(2, (s.t1 - s.t0) * this.pps - 1);
+      g.fillStyle = charOf(p, s).color; g.globalAlpha = (faded(s) ? 0.05 : 0.13) + (on ? 0.14 : 0);
+      this.rect(this.x(s.t0), sy, ww, sh, 8); g.fill();
+      if (on) { g.globalAlpha = 1; g.strokeStyle = g.fillStyle; g.lineWidth = 1.5; g.stroke(); }
     }
     g.globalAlpha = 1;
-    if (this.speech) {
-      let i = 0;
-      this.bars(this.speech, 0, p.duration, LANES.speech, t => {
-        while (i < vis.length && vis[i].t1 < t) i++;
-        const s = vis[i];
-        if (!s || s.t0 > t + STEP / this.pps) return '#4a505c';
-        return this.filter && this.filter !== s.ch ? '#4a505c' : charOf(p, s).color;
-      });
+    if (this.speech && this.wave(this.speech, 0, p.duration, LANES.speech)) {
+      g.save(); g.clip(); g.fillStyle = '#4b5260'; g.fillRect(0, sy, w, sh);
+      for (const s of vis) if (!faded(s)) { g.fillStyle = charOf(p, s).color; g.fillRect(this.x(s.t0), sy, (s.t1 - s.t0) * this.pps, sh); }
+      g.restore();
     }
-    g.font = '600 11px Onest, sans-serif'; g.textBaseline = 'top';
+    // Имена: только настоящие, безымянный голос узнаётся по серому цвету
+    g.font = '650 11.5px Onest, sans-serif'; g.textBaseline = 'top';
     let edge = -99;
     for (const s of vis) {
-      const ch = charOf(p, s), x0 = Math.max(this.x(s.t0), 0), room = this.x(s.t1) - x0, tw = g.measureText(ch.name).width + 10;
-      if (room < 30 || x0 < edge) continue;
-      const ww = Math.min(tw, room);
-      g.save(); this.rect(x0, NAME_Y, ww, 15, 4); g.clip();
-      g.fillStyle = ch.color; g.fillRect(x0, NAME_Y, ww, 15);
-      g.fillStyle = '#16181d'; g.fillText(ch.name, x0 + 5, NAME_Y + 2); g.restore(); edge = x0 + ww + 2;
+      const ch = charOf(p, s); if (ch.name === NONAME) continue;
+      const x0 = Math.max(this.x(s.t0), 0), room = this.x(s.t1) - x0, tw = g.measureText(ch.name).width;
+      if (tw > room || x0 < edge) continue; // обрезанных имён не бывает: не влезло — не пишем
+      g.fillStyle = ch.color; g.fillText(ch.name, x0 + 2, NAME_Y + 3); edge = x0 + tw + 8;
     }
 
-    // Моя озвучка
+    // Озвучка
     const [dy, dh] = LANES.dub;
     for (const s of vis) {
       if (!s.dub) continue;
       const c = charOf(p, s).color;
-      if (!s.take) {
-        g.strokeStyle = c; g.globalAlpha = 0.5; g.lineWidth = 1; g.setLineDash([4, 3]);
-        this.rect(this.x(s.t0) + .5, dy + .5, Math.max(3, (s.t1 - s.t0) * this.pps - 1), dh - 1, 5); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
-        continue;
-      }
-      const a = takeStart(s), x0 = this.x(a), ww = s.take.dur * this.pps;
+      if (!s.take) { if (!faded(s)) { g.fillStyle = c; g.globalAlpha = 0.07; this.rect(this.x(s.t0), dy, Math.max(3, (s.t1 - s.t0) * this.pps - 1), dh, 8); g.fill(); g.globalAlpha = 1; } continue; }
+      const a = takeStart(s), x0 = this.x(a), ww = Math.max(3, s.take.dur * this.pps);
       if (x0 > w || x0 + ww < 0) continue;
-      g.fillStyle = c; g.globalAlpha = s.id === this.sel ? 0.34 : 0.2; this.rect(x0, dy, Math.max(3, ww), dh, 5); g.fill(); g.globalAlpha = 1;
+      g.fillStyle = c; g.globalAlpha = 0.2; this.rect(x0, dy, ww, dh, 8); g.fill(); g.globalAlpha = 1;
+      if (s.id === this.sel) { g.strokeStyle = c; g.lineWidth = 1.5; g.stroke(); }
       const pk = this.cb.takePeaks(s);
-      if (pk) this.bars(pk, a, s.take.dur, LANES.dub, c, 1, a);
-      if (s.id === this.sel) { g.strokeStyle = '#fff'; g.lineWidth = 1.5; this.rect(x0, dy + .75, ww, dh - 1.5, 5); g.stroke(); }
+      if (pk && this.wave(pk, a, s.take.dur, LANES.dub, a)) { g.fillStyle = c; g.fill(); }
     }
 
-    // Фон
-    if (this.bg) this.bars(this.bg, 0, p.duration, LANES.bg, '#7d8aa0');
+    if (this.bg && this.wave(this.bg, 0, p.duration, LANES.bg)) { g.fillStyle = bgGain(p) ? '#8f9bb0' : '#3b414d'; g.fill(); }
 
-    // Эффекты
-    const [fy, fh] = LANES.sfx;
+    // Свои эффекты
+    const [fy, fh] = LANES.sfx; g.font = '600 12px Onest, sans-serif';
     for (const f of p.sfx) {
-      const x0 = this.x(f.t), ww = Math.max(6, f.dur * this.pps);
+      const x0 = this.x(f.t), ww = Math.max(8, f.dur * this.pps);
       if (x0 > w || x0 + ww < 0) continue;
-      g.fillStyle = f.id === this.selSfx ? '#fff' : '#c9d1de'; this.rect(x0, fy, ww, fh, 4); g.fill();
-      g.save(); g.beginPath(); g.rect(x0, fy, ww - 3, fh); g.clip(); g.fillStyle = '#16181d'; g.fillText(f.name, Math.max(x0, 0) + 5, fy + 6); g.restore();
+      g.fillStyle = f.id === this.selSfx ? '#fff' : '#c9d1de'; this.rect(x0, fy, ww, fh, 8); g.fill();
+      if (g.measureText(f.name).width + 14 < ww) { g.fillStyle = '#16181d'; g.fillText(f.name, Math.max(x0, 0) + 8, fy + fh / 2 - 6); }
     }
 
     // Ручки выбранной реплики
     const s = this.sel && p.segs.find(q => q.id === this.sel);
     if (s) {
       g.fillStyle = '#fff';
-      for (const t of [s.t0, s.t1]) { this.rect(this.x(t) - 2.5, sy + sh / 2 - 13, 5, 26, 2.5); g.fill(); }
+      for (const t of [s.t0, s.t1]) { this.rect(this.x(t) - 2.5, sy + sh / 2 - 12, 5, 24, 2.5); g.fill(); }
     }
-
-    this.labels();
-    g.fillStyle = '#fff'; g.fillRect(w / 2 - 0.75, 14, 1.5, HEIGHT - 14);
-    g.beginPath(); g.moveTo(w / 2 - 5, 10); g.lineTo(w / 2 + 5, 10); g.lineTo(w / 2, 17); g.fill();
-  }
-
-  labels() {
-    const g = this.g, p = this.p; g.font = '500 10px Onest, sans-serif'; g.textBaseline = 'middle';
-    const L = [[LANES.speech, p.stems ? 'Речь' : 'Оригинал', true], [LANES.dub, 'Озвучка', true], [LANES.bg, p.stems ? 'Фон' : p.an?.status === 'run' ? 'Фон: отделяю от речи' : 'Фон не отделён', !p.stems], [LANES.sfx, 'Эффекты', !p.sfx.length]];
-    for (const [[y, hh], text, strong] of L) {
-      const ww = g.measureText(text).width, yy = y + hh - 8;
-      g.fillStyle = 'rgba(22,24,29,.78)'; g.fillRect(0, yy - 8, ww + 12, 16);
-      g.fillStyle = strong ? '#aab2c0' : '#8a92a1'; g.fillText(text, 6, yy);
-    }
-    g.textBaseline = 'top';
+    g.fillStyle = '#fff'; this.rect(this.ax - 1, 14, 2, HEIGHT - 14, 1); g.fill();
+    g.beginPath(); g.arc(this.ax, 14, 4, 0, 7); g.fill();
   }
 
   ruler(ta, tb) {
@@ -167,7 +151,7 @@ export class Timeline {
       const x = this.x(t); g.fillRect(x, 14, 1, 5); g.fillText(fmt(t, st < 1), x + 4, 3);
     }
   }
-  rect(x, y, w, h, r) { this.g.beginPath(); this.g.roundRect(x, y, Math.max(0, w), h, Math.min(r, w / 2)); }
+  rect(x, y, w, h, r) { this.g.beginPath(); this.g.roundRect(x, y, Math.max(0, w), h, Math.max(0, Math.min(r, w / 2))); }
 
   /** Полоса всей серии: слой с репликами кэшируется, каждый кадр рисуется только курсор. */
   drawMap() {
@@ -190,7 +174,7 @@ export class Timeline {
     g.fillStyle = '#fff'; g.fillRect(this.e.t / D * w - 1, 0, 2, hh);
   }
 
-  zoom(k, cx = this.w / 2) {
+  zoom(k) {
     // Лента привязана к курсору, поэтому масштаб меняется вокруг него.
     this.pps = clamp(this.pps * k, Math.max(MIN, this.w / (this.p.duration || 1) * 0.9), MAX); this.dirty = true;
   }

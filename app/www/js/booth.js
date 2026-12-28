@@ -1,60 +1,90 @@
-// Запись реплик: крупный текст, подводка видео, запись, прослушивание, следующая.
-import { h, $, fmt, encodeWav, uid } from './util.js';
-import { charOf, dir } from './model.js';
+// Пошаговая озвучка: одна реплика на экране, запись, прослушивание, следующая.
+import { h, $, fmt, encodeWav, uid, clamp } from './util.js';
+import { charOf, dir, NONAME } from './model.js';
 import { computePeaks, RATE } from './peaks.js';
 import * as P from './platform.js';
 
-const LEAD = 2, TAIL = 1.5;
+const LEAD = 2, TAIL = 1.5, PAD = 0.3;
+const I = {
+  close: 'M6 6l12 12M18 6L6 18', prev: 'M14.5 6l-6 6 6 6', next: 'M9.5 6l6 6-6 6',
+  play: 'M8 5.5v13l11-6.5z', pause: 'M9 6v12M15 6v12', stop: 'M8 8h8v8H8z',
+};
+const icon = d => { const n = 'http://www.w3.org/2000/svg', s = document.createElementNS(n, 'svg'), q = document.createElementNS(n, 'path'); s.setAttribute('viewBox', '0 0 24 24'); q.setAttribute('d', d); s.append(q); return s; };
 
 export class Booth {
-  constructor(el, { engine, recorder, getProject, settings, onTake, onClose, toast }) {
-    Object.assign(this, { el, e: engine, r: recorder, getProject, settings, onTake, onClose, toast });
+  /** o: { engine, getProject, settings, onTake, onClose, onFinish, toast, speech() } */
+  constructor(el, o) { this.el = el; this.e = o.engine; Object.assign(this, o); }
+
+  open(list, i = 0) {
+    this.list = list; this.i = i; this.el.hidden = false; P.keepAwake(true); this.go(i);
   }
-  async open(list, i = 0) {
-    this.list = list; this.i = i; this.state = 'idle';
-    this.e.pause();
-    try { await this.r.open(this.settings.denoise); } catch (e) { this.toast(e.message); return false; }
-    this.el.hidden = false; P.keepAwake(true);
-    this.show(); this.run();
-    return true;
-  }
-  close() {
+  close(quiet) {
     if (this.el.hidden) return;
-    this.state = 'closed'; this.e.silent = false; this.e.pause(); this.r.close();
-    this.el.hidden = true; P.keepAwake(false); this.onClose();
+    this.token = null; this.state = 'closed'; this.e.silent = false; this.e.pause(); this.r?.close();
+    this.el.hidden = true; P.keepAwake(false); if (!quiet) this.onClose(this.seg);
   }
   get seg() { return this.list[this.i]; }
 
+  /** Перейти к реплике. Запись сама не начинается: сначала можно прочитать и послушать. */
+  go(i) {
+    this.token = null; if (this.state === 'rec') this.r.stop();
+    this.i = clamp(i, 0, this.list.length - 1); const s = this.seg;
+    this.state = s.take ? 'done' : 'idle'; this.e.silent = false; this.e.pause(); this.e.setMode('orig'); this.e.seek(s.t0 + 0.05);
+    this.show();
+  }
+  next() {
+    if (this.i + 1 < this.list.length) return this.go(this.i + 1);
+    this.close(true); this.onFinish(this.seg);
+  }
+
   show() {
-    const p = this.getProject(), s = this.seg, c = charOf(p, s), k = p.segs.indexOf(s), prev = p.segs[k - 1], next = p.segs[k + 1];
-    const near = q => q && Math.abs(q.t0 - s.t0) < 25 ? h('p', { class: 'nb' }, `${charOf(p, q).name}: ${q.text || '…'}`) : null;
+    const p = this.getProject(), s = this.seg, c = charOf(p, s), k = p.segs.indexOf(s), done = this.list.filter(x => x.take).length;
+    const near = q => q && Math.abs(q.t0 - s.t0) < 25 ? h('p', { class: 'nb' }, charOf(p, q).name === NONAME ? '' : h('b', { style: `color:${charOf(p, q).color}` }, charOf(p, q).name + ' '), q.text || '…') : null;
     this.el.style.setProperty('--c', c.color);
     this.el.replaceChildren(
-      h('div', { class: 'hd' }, h('b', {}, c.name), h('span', { class: 'dim small' }, this.list.length > 1 ? `${this.i + 1} из ${this.list.length} · ` : '', fmt(s.t0, true), ` · ${(s.t1 - s.t0).toFixed(1)} с`)),
-      h('div', { class: 'cue' }, near(prev), h('p', { style: `font-size:${s.text.length > 160 ? 20 : s.text.length > 70 ? 25 : 32}px` }, s.text || 'Текста пока нет. Говорите по картинке.'), near(next)),
-      h('div', { class: 'state' }), h('canvas'), h('div', { class: 'row' }));
-    this.buttons();
+      h('div', { class: 'hd' }, h('button', { class: 'ico', 'aria-label': 'Закончить озвучку', onclick: () => this.close() }, icon(I.close)),
+        h('div', { class: 'cnt' }, h('span', {}, `Реплика ${this.i + 1} из ${this.list.length}`), h('div', { class: 'prog' }, h('i', { style: `width:${done / this.list.length * 100}%` }))),
+        h('span', { class: 'dim small num' }, `готово ${done}`)),
+      h('div', { class: 'cue' },
+        near(p.segs[k - 1]),
+        h('div', { class: 'me' }, h('span', { class: 'who' }, c.name), h('p', { style: `font-size:${s.text.length > 160 ? 20 : s.text.length > 70 ? 24 : 30}px` }, s.text || 'Текста нет. Говорите по картинке.')),
+        near(p.segs[k + 1])),
+      h('div', { class: 'state' }),
+      h('div', { class: 'waves' }, h('span', {}, 'Оригинал'), h('canvas', { id: 'bw0' }), h('span', {}, 'Озвучка'), h('canvas', { id: 'bw1' })),
+      h('div', { class: 'ctl' }));
+    this.buttons(); this.say(s.take ? 'Записано' : `${fmt(s.t0, true)} · ${(s.t1 - s.t0).toFixed(1)} с`);
   }
   buttons() {
-    const row = $('.row', this.el), b = (t, f, cls = '') => h('button', { class: 'btn ' + cls, onclick: f }, t);
-    if (this.state === 'lead' || this.state === 'rec') row.replaceChildren(b('Отмена', () => this.cancel()), b('Стоп', () => this.finish(), 'rec'));
-    else if (this.state === 'done') row.replaceChildren(
-      b('Прослушать', () => this.listen()), b('Записать заново', () => { this.show(); this.run(); }),
-      b('Закончить', () => this.close()), this.i + 1 < this.list.length ? b('Следующая', () => { this.i++; this.show(); this.run(); }, 'main') : b('Готово', () => this.close(), 'main'));
-    else row.replaceChildren(b('Закрыть', () => this.close()), b('Записать', () => { this.show(); this.run(); }, 'rec'));
+    const s = this.seg, live = this.state === 'lead' || this.state === 'rec', last = this.i + 1 === this.list.length;
+    const b = (name, d, f, cls = '', off) => h('button', { class: cls, onclick: f, disabled: !!off }, h('span', { class: 'rnd' }, d && icon(d)), name);
+    $('.ctl', this.el).replaceChildren(
+      b('Назад', I.prev, () => this.go(this.i - 1), '', live || !this.i),
+      b('Оригинал', this.hear === 'orig' ? I.pause : I.play, () => this.listen('orig'), '', live),
+      live ? b('Стоп', I.stop, () => this.finish(), 'main live') : b(s.take ? 'Заново' : 'Записать', null, () => this.run(), 'main'),
+      b('Моя', this.hear === 'dub' ? I.pause : I.play, () => this.listen('dub'), '', live || !s.take),
+      b(last && s.take ? 'Готово' : 'Дальше', I.next, () => this.next(), s.take ? 'hot' : '', live));
   }
   say(t, live) { const s = $('.state', this.el); if (s && s.textContent !== t) { s.textContent = t; s.classList.toggle('live', !!live); } }
 
+  listen(mode) {
+    const s = this.seg;
+    if (this.hear) { const same = this.hear === mode; this.e.pause(); if (same) return; }
+    this.hear = mode; this.buttons(); this.e.setMode(mode);
+    this.e.seek(Math.max(0, s.t0 - PAD));
+    this.e.play((mode === 'dub' ? Math.max(s.t1, s.t0 + s.take.offset + s.take.dur) : s.t1) + 0.15, () => { this.hear = null; if (!this.el.hidden) this.buttons(); });
+  }
+
   async run() {
     const s = this.seg, my = this.token = {};
+    this.e.pause(); this.hear = null;
+    try { await this.r.open(this.settings.denoise); } catch (e) { this.toast(e.message); return; }
+    if (this.token !== my) return;
     this.state = 'lead'; this.buttons(); this.say('Приготовьтесь');
-    this.e.pause(); this.e.setMode('orig'); this.e.silent = !this.settings.monitor;
-    const from = Math.max(0, s.t0 - LEAD);
-    this.e.seek(from);
+    this.e.setMode('orig'); this.e.silent = !this.settings.monitor;
+    this.e.seek(Math.max(0, s.t0 - LEAD));
     // В начале серии подводки не хватает: ждём недостающее время до старта видео.
     await new Promise(r => setTimeout(r, 150 + Math.max(0, LEAD - s.t0) * 1000));
-    if (this.token !== my) return;
-    await this.e.play();
+    if (this.token === my) await this.e.play();
   }
   /** Раз в кадр из общего цикла */
   tick() {
@@ -68,37 +98,47 @@ export class Booth {
       if (t > s.t1) this.say('Договаривайте', true);
       if (t > s.t1 + TAIL || !this.e.playing) this.finish();
     }
-    this.meter();
+    this.draw(t);
   }
-  meter() {
-    const c = $('canvas', this.el); if (!c) return;
-    const w = c.clientWidth, hh = c.clientHeight; if (c.width !== w * 2) { c.width = w * 2; c.height = hh * 2; }
-    const g = c.getContext('2d'); g.setTransform(2, 0, 0, 2, 0, 0); g.clearRect(0, 0, w, hh);
-    const s = this.seg, total = s.t1 - s.t0 + TAIL, bars = this.r.bars, dt = 1024 / this.r.ctx.sampleRate;
-    g.fillStyle = 'rgba(255,255,255,.07)'; g.fillRect(0, 0, w * (s.t1 - s.t0) / total, hh);
-    if (this.state === 'lead' || this.state === 'idle') { const v = Math.min(1, this.r.level * 1.6) * (hh - 10); g.fillStyle = '#6b7382'; g.fillRect(6, (hh - v) / 2, 4, Math.max(2, v)); return; }
-    g.fillStyle = this.state === 'rec' ? '#ff4a45' : charOf(this.getProject(), s).color;
-    const n = Math.floor(w / 3), per = total / n / dt;
-    for (let i = 0; i < n && i * per < bars.length; i++) {
-      let m = 0; for (let j = Math.floor(i * per); j < Math.min(bars.length, Math.ceil((i + 1) * per)); j++) m = Math.max(m, bars[j]);
-      const v = Math.max(2, Math.min(1, m * 1.6) * (hh - 8)); g.fillRect(i * 3, (hh - v) / 2, 2, v);
+  /** Две дорожки одна под другой в общем масштабе: сразу видно, попали ли вы в реплику. */
+  draw(t) {
+    const p = this.getProject(), s = this.seg, from = s.t0 - PAD, len = s.t1 - s.t0 + PAD + TAIL, col = charOf(p, s).color;
+    const take = this.state !== 'rec' && this.state !== 'lead' && s.take, bars = this.r?.bars || [], dt = this.r ? 1024 / this.r.ctx.sampleRate : 1;
+    const speech = this.speech(), mine = take && this.takePeaks(s);
+    const rows = [['#bw0', col, u => speech ? speech.max(Math.max(0, u), Math.max(0, u) + len / 110) : 0],
+      ['#bw1', this.state === 'rec' ? '#ff4a45' : col, u => {
+        if (take) { const q = u - s.t0 - take.offset; return q < 0 || q > take.dur || !mine ? 0 : mine.max(q, q + len / 110); }
+        if (this.state !== 'rec') return 0;
+        const j = Math.floor((u - this.t0) / dt), n = Math.ceil(len / 110 / dt); let m = 0; for (let i = Math.max(0, j); i < Math.min(bars.length, j + n); i++) m = Math.max(m, bars[i]); return Math.min(1, m * 1.6);
+      }]];
+    for (const [id, color, val] of rows) {
+      const c = $(id, this.el); if (!c) return;
+      const w = c.clientWidth, hh = c.clientHeight; if (c.width !== w * 2) { c.width = w * 2; c.height = hh * 2; }
+      const g = c.getContext('2d'), X = u => (u - from) / len * w; g.setTransform(2, 0, 0, 2, 0, 0); g.clearRect(0, 0, w, hh);
+      g.fillStyle = color; g.globalAlpha = 0.13; g.beginPath(); g.roundRect(X(s.t0), 0, X(s.t1) - X(s.t0), hh, 8); g.fill(); g.globalAlpha = 1;
+      const n = 110, v = Array.from({ length: n }, (_, i) => val(from + i / n * len)), a = i => Math.max(0.8, ((v[i - 1] || 0) + 2 * v[i] + (v[i + 1] || 0)) / 4 * (hh / 2 - 4)), x = i => i / (n - 1) * w;
+      g.beginPath(); g.moveTo(0, hh / 2);
+      for (let i = 0; i < n - 1; i++) g.quadraticCurveTo(x(i), hh / 2 - a(i), (x(i) + x(i + 1)) / 2, hh / 2 - (a(i) + a(i + 1)) / 2);
+      g.lineTo(w, hh / 2);
+      for (let i = n - 1; i > 0; i--) g.quadraticCurveTo(x(i), hh / 2 + a(i), (x(i) + x(i - 1)) / 2, hh / 2 + (a(i) + a(i - 1)) / 2);
+      g.fill();
+      if (this.e.playing && t >= from && t <= from + len) { g.fillStyle = '#fff'; g.fillRect(X(t) - 1, 0, 2, hh); }
     }
   }
-  cancel() { this.token = null; this.r.stop(); this.e.pause(); this.e.silent = false; this.state = 'idle'; this.say(''); this.buttons(); }
 
   async finish() {
-    if (this.state === 'lead') return this.cancel();
+    if (this.state === 'lead') { this.token = null; this.e.pause(); this.e.silent = false; this.state = this.seg.take ? 'done' : 'idle'; this.say(''); return this.buttons(); }
     if (this.state !== 'rec') return;
     this.state = 'saving'; this.token = null;
     const { pcm, rate } = this.r.stop(), s = this.seg;
     this.e.pause(); this.e.silent = false;
-    if (pcm.length < rate * 0.15) { this.state = 'idle'; this.say('Слишком коротко'); return this.buttons(); }
+    if (pcm.length < rate * 0.15) { this.state = s.take ? 'done' : 'idle'; this.say('Слишком коротко, попробуйте ещё раз'); return this.buttons(); }
     const take = await saveTake(this.getProject(), pcm, rate, this.t0 - s.t0 - (this.settings.latency || 0) / 1000);
     await this.onTake(s, take);
-    const loud = pcm.some(x => Math.abs(x) > 0.02);
-    this.state = 'done'; this.say(loud ? 'Записано' : 'Записано, но почти без звука. Проверьте микрофон.'); this.buttons();
+    if (this.el.hidden || this.seg !== s) return;
+    this.state = 'done'; this.e.seek(s.t0 + 0.05); this.show();
+    if (!pcm.some(x => Math.abs(x) > 0.02)) this.say('Записано, но почти без звука. Проверьте микрофон.');
   }
-  listen() { const s = this.seg; this.e.setMode('dub'); this.e.seek(Math.max(0, s.t0 - 0.4)); this.e.play(Math.max(s.t1, s.t0 + s.take.offset + s.take.dur) + 0.2); }
 }
 
 /** Отсчёты → WAV на диске и запись дубля для проекта */

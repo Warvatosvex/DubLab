@@ -50,13 +50,15 @@ export async function peaksFrom(path, out, duration = 0, onProgress) {
   return true;
 }
 
-/** Кадр для списка проектов */
-export async function makeThumb(video, id, t) {
+/** Кадр для списка проектов: отдельный невидимый плеер, чтобы не трогать основной */
+export async function thumbOf(src, id, t) {
+  const video = document.createElement('video'); video.muted = true; video.preload = 'auto'; video.src = src;
   try {
+    await new Promise((ok, no) => { video.onseeked = ok; video.onerror = no; video.onloadedmetadata = () => { video.currentTime = t; }; setTimeout(no, 15000); });
     const c = document.createElement('canvas'); c.width = 288; c.height = 162;
     const s = Math.max(c.width / video.videoWidth, c.height / video.videoHeight), w = video.videoWidth * s, hh = video.videoHeight * s;
     c.getContext('2d').drawImage(video, (c.width - w) / 2, (c.height - hh) / 2, w, hh);
     const b = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.8));
     await P.write(`${dir(id)}/thumb.jpg`, new Uint8Array(await b.arrayBuffer()));
-  } catch { /* без картинки тоже можно */ }
+  } catch { /* без картинки тоже можно */ } finally { video.removeAttribute('src'); video.load(); }
 }

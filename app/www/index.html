@@ -10,12 +10,23 @@
 <body>
 <main id="home" class="screen"></main>
 
+<main id="process" class="screen" hidden>
+  <header class="bar"><button class="ico" id="pback" aria-label="К проектам"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button></header>
+  <div class="mid">
+    <h1 id="pname"></h1>
+    <p id="pnum" role="progressbar" aria-valuemin="0" aria-valuemax="100"></p>
+    <div class="prog"><i id="pbar"></i></div>
+    <p id="ptext"></p>
+    <p id="pleft" class="dim small"></p>
+  </div>
+  <button id="pcancel" class="btn">Отменить</button>
+</main>
+
 <main id="editor" class="screen" hidden>
-  <header class="bar">
+  <header class="bar" id="top">
     <button class="ico" id="back" aria-label="К проектам"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
     <button id="title" class="title"></button>
-    <button class="ico" id="mixer" aria-label="Громкость и эффекты"><svg viewBox="0 0 24 24"><path d="M6 4v9M6 17v3M12 4v3M12 11v9M18 4v11M18 19v1M3.5 15h5M9.5 9h5M15.5 17h5"/></svg></button>
-    <button id="export" class="btn main small">Экспорт</button>
+    <button id="export" class="btn small">Экспорт</button>
   </header>
 
   <section id="stage">
@@ -32,19 +43,24 @@
     <div class="seg" role="group" aria-label="Что звучит">
       <button id="m-orig" aria-pressed="true">Оригинал</button><button id="m-dub" aria-pressed="false">Мой дубляж</button>
     </div>
-    <button class="ico" id="zout" aria-label="Мельче"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
-    <button class="ico" id="zin" aria-label="Крупнее"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
   </div>
 
   <section id="work">
     <canvas id="map" aria-label="Вся серия"></canvas>
-    <canvas id="wave" aria-label="Звуковые волны"></canvas>
-    <div id="quick" hidden></div>
-    <div id="job" hidden></div>
+    <div id="tracks">
+      <div id="lanes">
+        <span style="top:36px;height:44px">Оригинал</span>
+        <span style="top:86px;height:44px">Озвучка</span>
+        <button id="bgsw" style="top:136px;height:32px" role="switch">Фон / Музыка<i></i></button>
+        <button id="mixer" style="top:174px;height:32px" aria-label="Эффекты и громкость">Эффекты<svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+      </div>
+      <canvas id="wave" aria-label="Звуковые волны"></canvas>
+    </div>
     <nav id="chips" aria-label="Персонажи"></nav>
     <div id="listhead"></div>
     <div id="lines"></div>
   </section>
+  <footer id="go"><button id="start" class="btn main wide">Начать озвучку</button></footer>
   <section id="booth" hidden></section>
 </main>
 

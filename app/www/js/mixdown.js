@@ -1,5 +1,5 @@
 // План экспорта: список команд FFmpeg. Чистая функция, тест — tests/mixdown.test.mjs.
-import { muteIntervals, clips } from './model.js';
+import { muteIntervals, clips, bgGain } from './model.js';
 
 const n = x => (+x).toFixed(3).replace(/\.?0+$/, '');
 const BATCH = 24; // столько файлов открываем одновременно
@@ -36,7 +36,7 @@ export function buildMixdown(p, io, hasAudio = true) {
   const inputs = ['-i', io.video], f = [], mix = [];
   if (p.stems) {
     inputs.push('-i', io.bg, '-i', io.vocals);
-    f.push(`[1:a]${st},volume=${n(p.mix.bg)}[bg]`, `[2:a]${st},${gate(0, 1)}[vo]`);
+    f.push(`[1:a]${st},volume=${n(bgGain(p))}[bg]`, `[2:a]${st},${gate(0, 1)}[vo]`);
     mix.push('[bg]', '[vo]');
   } else if (hasAudio) {
     f.push(`[0:a:0]${st},${gate(p.mix.duck, 1)}[orig]`);
