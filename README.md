@@ -16,7 +16,7 @@ cd app && npm ci && npx cap sync android
 cd android && ./gradlew assembleDebug
 ```
 
-Проверка на эмуляторе x86_64: `./gradlew assembleDebug assembleDebugAndroidTest -Pabi=x86_64`, затем `sh app/device-test.sh`.
+Проверка на эмуляторе x86_64: `./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -Pabi=x86_64`, затем `sh app/device-test.sh`.
 
 ## Что происходит после выбора видео
 
