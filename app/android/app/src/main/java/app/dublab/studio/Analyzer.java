@@ -43,6 +43,7 @@ final class Analyzer implements Work {
     private static final int SR = 44100, SR16 = 16000, WIN = 512;
     private static final int CHUNK = 30, MARGIN = 1; // секунды
     private static final int PART = 10; // кусков в одном сжатом файле
+    private static final int EDGE = 8192; // запас по краям сжатого файла: у начала и конца AAC звучит неточно
     private static final int PEAKS = 100; // значений волны в секунду
     private static final int FORMAT = 2;
     private static final String[] TRACKS = {"vocals", "bg"};
@@ -109,6 +110,21 @@ final class Analyzer implements Work {
 
     private File pcmFile(String track) {
         return new File(parts, track + ".pcm");
+    }
+
+    private File edgeFile(String track, String side) {
+        return new File(parts, track + "-" + side + ".pcm");
+    }
+
+    /** EDGE отсчётов начиная с from; за пределами куска — тишина */
+    private static void edge(File f, float[] l, float[] r, int from) throws IOException {
+        float[] a = new float[EDGE], b = new float[EDGE];
+        for (int i = 0; i < EDGE; i++) if (from + i >= 0 && from + i < l.length) {
+            a[i] = l[from + i];
+            b[i] = r[from + i];
+        }
+        truncate(f, 0);
+        append(f, a, b, 0, EDGE);
     }
 
     private File partFile(String track, int i) {
@@ -183,17 +199,21 @@ final class Analyzer implements Work {
         float[][] s = silent ? new float[][] {in[0], in[1], in[0], in[1]} : sep.split(in[0], in[1], SR);
         at(k, 0.5);
         now = k;
+        boolean full = (k + 1) % PART == 0 || k + 1 == chunks;
         for (int t = 0; t < 2; t++) {
+            // Соседний звук берём из перекрытия куска: он настоящий, поэтому стыка не слышно.
+            if (k % PART == 0) edge(edgeFile(TRACKS[t], "pre"), s[t * 2], s[t * 2 + 1], skip - EDGE);
+            if (full) edge(edgeFile(TRACKS[t], "post"), s[t * 2], s[t * 2 + 1], end);
             append(pcmFile(TRACKS[t]), s[t * 2], s[t * 2 + 1], skip, end);
             wave(peaksFile(TRACKS[t]), s[t * 2], s[t * 2 + 1], skip, end);
         }
         feed(to16k(s[0], s[1], skip, end));
         collect(false);
         if (stopped) return;
-        boolean full = (k + 1) % PART == 0 || k + 1 == chunks;
         if (full) for (String t : TRACKS) {
             File out = partFile(t, k / PART), tmp = new File(parts, "tmp.m4a");
-            ff.run("-f", "s16le", "-ar", "" + SR, "-ac", "2", "-i", pcmFile(t).getPath(), "-c:a", "aac", "-b:a", "256k", tmp.getPath());
+            ff.run("-f", "s16le", "-ar", "" + SR, "-ac", "2", "-i", "concat:" + edgeFile(t, "pre").getPath() + "|" + pcmFile(t).getPath() + "|" + edgeFile(t, "post").getPath(),
+                "-c:a", "aac", "-b:a", "256k", tmp.getPath());
             if (!tmp.renameTo(out)) throw new IOException("Не удалось сохранить " + out.getName());
         }
         save(k + 1);
@@ -212,7 +232,7 @@ final class Analyzer implements Work {
             a.add("-i");
             a.add(partFile(track, p).getPath());
             long len = Math.min((long) PART * CHUNK * SR, Math.round((duration - (double) p * PART * CHUNK) * SR));
-            f.append('[').append(p).append(":a]apad=whole_len=").append(len).append(",atrim=end_sample=").append(len).append(",asetpts=N/SR/TB[p").append(p).append("];");
+            f.append('[').append(p).append(":a]apad=whole_len=").append(EDGE + len).append(",atrim=start_sample=").append(EDGE).append(":end_sample=").append(EDGE + len).append(",asetpts=N/SR/TB[p").append(p).append("];");
             all.append("[p").append(p).append(']');
         }
         f.append(all).append("concat=n=").append(n).append(":v=0:a=1[o]");
