@@ -19,8 +19,8 @@ export const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
 export function fmt(t, frac = false) {
   t = Math.max(0, t);
-  const m = Math.floor(t / 60), s = Math.floor(t % 60);
-  return `${m}:${String(s).padStart(2, '0')}${frac ? '.' + Math.floor((t * 10) % 10) : ''}`;
+  const hh = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(Math.floor(t % 60)).padStart(2, '0');
+  return (hh ? `${hh}:${String(m).padStart(2, '0')}` : m) + ':' + s + (frac ? '.' + Math.floor((t * 10) % 10) : '');
 }
 
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);

@@ -14,39 +14,75 @@ export function unpack(b64) {
 }
 const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 
-/** lines: [{t0,t1,v}] → номер голоса для каждой реплики (или -1). Среднее связывание по косинусу. */
+const LIMIT = 3500; // больше реплик попарно не сравниваем: берём самые длинные, остальные — к ближайшему голосу
+
+/**
+ * lines: [{t0,t1,v}] → номер голоса для каждой реплики (или -1).
+ * Реплики сравниваются по всему фильму сразу, поэтому герой из первой сцены и он же
+ * через полтора часа попадают в одну группу.
+ */
 export function voices(lines, join = 0.42) {
-  const long = lines.map((l, i) => i).filter(i => lines[i].v && lines[i].t1 - lines[i].t0 >= 1.1);
-  const n = long.length, S = long.map(i => Float32Array.from(long, j => dot(lines[i].v, lines[j].v)));
-  let cl = long.map((_, k) => ({ k, m: [k] }));
-  const alive = new Uint8Array(n).fill(1), size = new Float32Array(n).fill(1);
+  const secs = i => lines[i].t1 - lines[i].t0;
+  let long = lines.map((l, i) => i).filter(i => lines[i].v && secs(i) >= 1.1);
+  if (long.length > LIMIT) long = long.sort((a, b) => secs(b) - secs(a)).slice(0, LIMIT).sort((a, b) => a - b);
+  const n = long.length, S = long.map(() => new Float32Array(n));
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) S[i][j] = S[j][i] = dot(lines[long[i]].v, lines[long[j]].v);
+
+  // Среднее связывание. Для каждой группы помним самую похожую — без полного перебора на каждом шаге.
+  const m = long.map(i => [i]), alive = new Uint8Array(n).fill(1), nn = new Int32Array(n).fill(-1), nv = new Float32Array(n).fill(-2);
+  const scan = i => { let v = -2, k = -1; const r = S[i]; for (let j = 0; j < n; j++) if (alive[j] && j !== i && r[j] > v) { v = r[j]; k = j; } nn[i] = k; nv[i] = v; };
+  for (let i = 0; i < n; i++) scan(i);
   for (;;) {
-    let best = join, a = -1, b = -1;
-    for (let i = 0; i < n; i++) if (alive[i]) { const r = S[i]; for (let j = i + 1; j < n; j++) if (alive[j] && r[j] > best) { best = r[j]; a = i; b = j; } }
+    let a = -1, best = join;
+    for (let i = 0; i < n; i++) if (alive[i] && nv[i] > best) { best = nv[i]; a = i; }
     if (a < 0) break;
-    for (let j = 0; j < n; j++) if (alive[j] && j !== a && j !== b) S[a][j] = S[j][a] = (S[a][j] * size[a] + S[b][j] * size[b]) / (size[a] + size[b]);
-    size[a] += size[b]; alive[b] = 0; cl[a].m.push(...cl[b].m);
+    const b = nn[a], x = m[a].length, y = m[b].length;
+    alive[b] = 0; m[a].push(...m[b]);
+    for (let j = 0; j < n; j++) if (alive[j] && j !== a) S[a][j] = S[j][a] = (S[a][j] * x + S[b][j] * y) / (x + y);
+    S[b] = null; scan(a);
+    for (let j = 0; j < n; j++) if (alive[j] && j !== a) { if (nn[j] === a || nn[j] === b) scan(j); else if (S[j][a] > nv[j]) { nv[j] = S[j][a]; nn[j] = a; } }
   }
-  let groups = cl.filter((_, i) => alive[i]).map(c => c.m.map(k => long[k]));
-  const mean = g => { const v = new Float32Array(lines[g[0]].v.length); for (const i of g) for (let d = 0; d < v.length; d++) v[d] += lines[i].v[d]; let s = Math.sqrt(dot(v, v)) || 1; return v.map(x => x / s); };
-  const secs = g => g.reduce((s, i) => s + lines[i].t1 - lines[i].t0, 0);
-  // Осколки (крик, шёпот) приклеиваем к ближайшему большому голосу, если он хоть немного похож.
-  groups.sort((x, y) => secs(y) - secs(x));
-  const big = groups.filter(g => g.length > 2 || secs(g) > 6), cb = big.map(mean), rest = [];
-  for (const g of groups) if (!big.includes(g)) {
-    const m = mean(g), sims = cb.map(c => dot(c, m)), k = sims.indexOf(Math.max(...sims));
-    if (k >= 0 && sims[k] > 0.3) big[k].push(...g); else rest.push(g);
+
+  const mean = g => { const v = new Float32Array(lines[g[0]].v.length); for (const i of g) { const w = Math.min(4, secs(i)); for (let d = 0; d < v.length; d++) v[d] += lines[i].v[d] * w; } const s = Math.sqrt(dot(v, v)) || 1; return v.map(x => x / s); };
+  const total = g => g.reduce((s, i) => s + secs(i), 0);
+  let groups = m.filter((_, i) => alive[i]).map(g => ({ g, c: mean(g) }));
+  // Один герой мог распасться на «спокойного», «кричащего» и «в телефоне». У больших групп
+  // средний голос надёжен: если средние близки, это один человек.
+  for (;;) {
+    let best = SAME, a = null, b = null;
+    for (let i = 0; i < groups.length; i++) for (let j = i + 1; j < groups.length; j++) {
+      if (Math.min(groups[i].g.length, groups[j].g.length) < 3) continue;
+      const s = dot(groups[i].c, groups[j].c); if (s > best) { best = s; a = groups[i]; b = groups[j]; }
+    }
+    if (!a) break;
+    a.g.push(...b.g); a.c = mean(a.g); groups = groups.filter(x => x !== b);
+  }
+  // Осколки (вскрик, шёпот) приклеиваем к ближайшему большому голосу, если он хоть немного похож.
+  // «Большой» зависит от длины фильма: две случайные фразы за два часа — ещё не герой.
+  groups.sort((x, y) => total(y.g) - total(x.g));
+  const least = Math.max(6, lines.length * 0.012), big = groups.filter(x => total(x.g) > least || x.g.length > least / 2), rest = [];
+  const cb = big.map(x => x.c);
+  for (const x of groups) if (!big.includes(x)) {
+    const sims = cb.map(c => dot(c, x.c)), k = sims.indexOf(Math.max(...sims));
+    if (k >= 0 && sims[k] > 0.33) big[k].g.push(...x.g); else rest.push(x);
   }
   groups = [...big, ...rest];
-  const out = new Array(lines.length).fill(-1), cent = groups.map(mean);
-  groups.forEach((g, k) => g.forEach(i => { out[i] = k; }));
+  const out = new Array(lines.length).fill(-1), cent = groups.map(x => mean(x.g));
+  groups.forEach((x, k) => x.g.forEach(i => { out[i] = k; }));
   // Короткие реплики: ближайший голос, при сомнении — тот, кто говорил вплотную рядом.
   lines.forEach((l, i) => {
     if (out[i] >= 0 || !cent.length) return;
-    if (l.v) { const s = cent.map(c => dot(c, l.v)), k = s.indexOf(Math.max(...s)); if (s[k] > 0.22) { out[i] = k; return; } }
+    if (l.v) { let v = -2, k = -1; cent.forEach((c, j) => { const s = dot(c, l.v); if (s > v) { v = s; k = j; } }); if (v > 0.22) { out[i] = k; return; } }
     for (const j of [i - 1, i + 1]) if (lines[j] && out[j] >= 0 && Math.min(Math.abs(lines[j].t1 - l.t0), Math.abs(l.t1 - lines[j].t0)) < 0.12) { out[i] = out[j]; return; }
   });
   return out;
+}
+const SAME = 0.6;
+
+/** Всё сразу: raw — строки разбора {t0,t1,text,e}. → { who, names: [[голос, имя]], cast } */
+export function identify(raw, title) {
+  const lines = raw.map(l => ({ ...l, v: unpack(l.e) })), who = voices(lines);
+  return { who, names: [...guessNames(lines, who, title)], cast: findCast(title, lines).names };
 }
 
 const TITLES = 'дед|дедушка|баба|бабушка|дядя|тётя|тетя|мистер|миссис|мисс|доктор|капитан|профессор|господин|госпожа|сержант|агент|король|принц|принцесса|пан|пані|дід|дядько|тітка|mr|mrs|miss|dr|doctor|captain|professor|uncle|aunt|grandpa|grandma|king|princess|agent';
@@ -175,15 +211,17 @@ export function guessNames(lines, who, title = '') {
   };
   const alike = (a, b) => { const x = center(a), y = center(b); return x && y ? dot(x, y) / Math.sqrt(dot(x, x) * dot(y, y) || 1) : 0; };
 
+  // Чем чаще имя звучит в фильме, тем больше подтверждений нужно: случайные совпадения тоже копятся.
+  const calls = new Map(); for (const m of all) for (const x of new Set([...m.call, ...m.self].map(norm))) calls.set(x, (calls.get(x) || 0) + 1);
   const out = new Map(), holder = new Map(), rank = [...ev.values()].sort((a, b) => b.s - a.s);
   for (const e of rank) {
     if (out.has(e.k)) continue;
     const ours = !!inCast(e.n);
     const enough = e.self || (ours ? e.s >= 1.5 || (cast.known && e.s >= 1) : e.at.size >= 2 && e.s >= (cast.known ? 4 : 2));
-    if (!enough) continue;
+    if (!enough || (!e.self && e.s < 0.3 * (calls.get(e.n) || 0))) continue;
     if (holder.has(e.n)) { if (alike(e.k, holder.get(e.n)) >= 0.25) out.set(e.k, e.n); continue; }
     // Имя с тем же успехом подходит другому, непохожему голосу — значит, уверенности нет.
-    const rival = rank.find(r => r !== e && r.n === e.n && !out.has(r.k) && e.s - r.s < 0.5 && alike(e.k, r.k) < 0.25);
+    const rival = rank.find(r => r !== e && r.n === e.n && !out.has(r.k) && e.s - r.s < Math.max(0.5, 0.15 * e.s) && alike(e.k, r.k) < 0.25);
     if (rival && !e.self) continue;
     out.set(e.k, e.n); holder.set(e.n, e.k);
   }

@@ -2,17 +2,31 @@
 import * as P from './platform.js';
 import { addCharacter, dir, NONAME } from './model.js';
 import { uid } from './util.js';
-import { unpack, voices, guessNames, findCast } from './voices.js';
+import { identify } from './voices.js';
 
-export const VERSION = 3; // правила имён; проекты со старыми правилами пересчитываются при открытии
+export const VERSION = 4; // правила имён; проекты со старыми правилами пересчитываются при открытии
 
-export async function readAnalysis(id) {
+const text = b => new TextDecoder().decode(b);
+/** Состояние разбора: { done, progress, … } или null */
+export async function readState(id) {
   const b = await P.read(`${dir(id)}/analysis.json`);
-  try { return b && JSON.parse(new TextDecoder().decode(b)); } catch { return null; }
+  try { return b && JSON.parse(text(b)); } catch { return null; }
 }
+/** Состояние вместе с репликами. Они лежат отдельным файлом, строка — реплика. */
+export async function readAnalysis(id) {
+  const st = await readState(id); if (!st || st.lines) return st;
+  const b = await P.read(`${dir(id)}/lines.jsonl`); st.lines = [];
+  if (b) for (const l of text(b).split('\n')) if (l) try { st.lines.push(JSON.parse(l)); } catch { /* недописанный хвост */ }
+  return st;
+}
+const think = (lines, title) => new Promise((ok, no) => {
+  const w = new Worker(new URL('./voices-worker.js', import.meta.url), { type: 'module' });
+  w.onmessage = e => { ok(e.data); w.terminate(); }; w.onerror = e => { no(e); w.terminate(); };
+  w.postMessage({ lines, title });
+}).catch(() => identify(lines, title));
 
 /** Добавить реплики, которых ещё нет в проекте, и раздать их героям */
-export function applyAnalysis(p, st) {
+export async function applyAnalysis(p, st) {
   const lines = st.lines || [];
   for (let i = p.an.n || 0; i < lines.length; i++) {
     const l = lines[i];
@@ -20,13 +34,13 @@ export function applyAnalysis(p, st) {
   }
   p.an.n = lines.length; p.an.lang = st.lang;
   p.segs.sort((a, b) => a.t0 - b.t0);
-  assign(p, lines);
+  await assign(p, lines);
   p.an.ver = VERSION;
 }
 
-function assign(p, raw) {
-  const lines = raw.map(l => ({ ...l, v: unpack(l.e) })), who = voices(lines), names = guessNames(lines, who, p.name);
-  p.an.cast = findCast(p.name, lines).names;
+async function assign(p, raw) {
+  const r = await think(raw, p.name), who = r.who, names = new Map(r.names);
+  p.an.cast = r.cast;
   // Героев, которых создала программа, собираем заново; ваши остаются.
   const kept = new Set(p.segs.filter(s => s.who || s.n == null).map(s => s.ch));
   p.characters = p.characters.filter(c => kept.has(c.id));
@@ -45,14 +59,14 @@ function assign(p, raw) {
 export async function upgrade(p) {
   if (p.ver === VERSION) return false;
   const st = p.an?.status === 'done' && p.an.ver !== VERSION ? await readAnalysis(p.id) : null;
-  if (st?.lines?.length && p.segs.some(s => s.n != null)) applyAnalysis(p, st);
+  if (st?.lines?.length && p.segs.some(s => s.n != null)) await applyAnalysis(p, st);
   const quotes = p.characters.filter(c => c.name.startsWith('Кто сказал «'));
   if (quotes.length) {
     p.characters = p.characters.filter(c => !quotes.includes(c));
     const none = addCharacter(p, NONAME), bad = new Set(quotes.map(c => c.id));
     for (const s of p.segs) if (bad.has(s.ch)) s.ch = none.id;
   }
-  for (const s of p.segs) if (!s.take) s.dub = true;
+  if (!p.ver) for (const s of p.segs) if (!s.take) s.dub = true;
   p.ver = VERSION;
   return true;
 }

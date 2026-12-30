@@ -27,7 +27,7 @@
         </activity>
 
         <service
-            android:name=".AnalyzeService"
+            android:name=".WorkService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

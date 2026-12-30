@@ -10,6 +10,13 @@ export async function loadIndex() {
 }
 async function saveIndex(list) { await P.write('index.json', JSON.stringify(list)); }
 
+export const MAX_MINUTES = 120;
+
+/** Номер первой реплики, которая начинается не раньше t (список отсортирован по началу) */
+export function lowerBound(segs, t) { let a = 0, b = segs.length; while (a < b) { const m = (a + b) >> 1; if (segs[m].t0 < t) a = m + 1; else b = m; } return a; }
+/** Реплики, которые звучат в момент t. Самая длинная — 30 секунд, дальше назад не смотрим. */
+export function segsAt(p, t) { const out = []; for (let i = lowerBound(p.segs, t - 30); i < p.segs.length && p.segs[i].t0 <= t; i++) if (t <= p.segs[i].t1) out.push(p.segs[i]); return out; }
+
 let chain = Promise.resolve();
 export function saveProject(p) {
   p.updated = Date.now();

@@ -3,9 +3,6 @@ package app.dublab.studio;
 import android.content.Context;
 import android.content.res.AssetManager;
 import android.util.Base64;
-import com.arthenica.ffmpegkit.FFmpegKit;
-import com.arthenica.ffmpegkit.FFmpegSession;
-import com.arthenica.ffmpegkit.ReturnCode;
 import com.k2fsa.sherpa.onnx.OfflineRecognizer;
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
 import com.k2fsa.sherpa.onnx.OfflineRecognizerResult;
@@ -18,7 +15,6 @@ import com.k2fsa.sherpa.onnx.SpokenLanguageIdentification;
 import com.k2fsa.sherpa.onnx.SpokenLanguageIdentificationConfig;
 import com.k2fsa.sherpa.onnx.Vad;
 import com.k2fsa.sherpa.onnx.VadModelConfig;
-import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -32,35 +28,38 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Разбор серии прямо на телефоне, кусками по полминуты:
+ * Разбор фильма прямо на телефоне, кусками по полминуты с перекрытием в секунду:
  * речь отдельно от фона → границы реплик → текст → отпечаток голоса.
- * После каждого куска состояние сохраняется в analysis.json, поэтому прерванный разбор
- * продолжается с того же места.
+ *
+ * Память не зависит от длины: в ней только текущий кусок. Готовый звук каждые 5 минут
+ * сжимается в AAC (parts/), волны и реплики дописываются в конец файлов, а analysis.json
+ * хранит лишь номер куска. Прерванный разбор продолжается с последнего готового куска.
  */
-final class Analyzer implements AutoCloseable {
-    interface Listener {
-        void onProgress(double p);
-    }
-
+final class Analyzer implements Work {
     private static final int SR = 44100, SR16 = 16000, WIN = 512;
     private static final int CHUNK = 30, MARGIN = 1; // секунды
+    private static final int PART = 10; // кусков в одном сжатом файле
+    private static final int PEAKS = 100; // значений волны в секунду
+    private static final int FORMAT = 2;
+    private static final String[] TRACKS = {"vocals", "bg"};
     private static final String M = "models/";
 
     private final Context ctx;
     private final AssetManager am;
-    private final File dir, video, state, voc, bg;
+    private final File dir, video, state, linesFile, parts;
     private final double duration;
-    private final Listener listener;
+    private Progress progress;
+    private final Ff ff = new Ff();
     private final int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
     private volatile boolean stopped;
 
     private JSONObject st;
-    private JSONArray lines;
+    private final StringBuilder fresh = new StringBuilder(); // реплики, ещё не записанные на диск
+    private int count;
     private String lang;
     private Vad vad;
     private Separator sep;
@@ -83,82 +82,156 @@ final class Analyzer implements AutoCloseable {
         }
     }
 
-    Analyzer(Context ctx, File dir, File video, double duration, String wantLang, Listener listener) throws IOException, JSONException {
+    Analyzer(Context ctx, File dir, File video, double duration, String wantLang) throws IOException, JSONException {
         this.ctx = ctx;
         this.am = ctx.getAssets();
         this.dir = dir;
         this.video = video;
         this.duration = duration;
-        this.listener = listener;
         state = new File(dir, "analysis.json");
-        voc = new File(dir, "voc.pcm");
-        bg = new File(dir, "bg.pcm");
+        linesFile = new File(dir, "lines.jsonl");
+        parts = new File(dir, "parts");
         st = state.exists() ? new JSONObject(new String(Files.readAllBytes(state.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
-        // Разбор начала прежняя версия с другой длиной куска: продолжить его нельзя.
-        if (!st.optBoolean("done") && st.optInt("len", CHUNK) != CHUNK) st = new JSONObject();
-        lines = st.optJSONArray("lines");
-        if (lines == null) lines = new JSONArray();
+        // Разбор начала прежняя версия приложения: её промежуточные файлы не подходят.
+        if (!st.optBoolean("done") && st.optInt("format", FORMAT) != FORMAT || st.has("len") && !st.optBoolean("done")) {
+            st = new JSONObject();
+            new File(dir, "voc.pcm").delete();
+            new File(dir, "bg.pcm").delete();
+        }
         lang = st.optString("lang", "auto".equals(wantLang) ? "" : wantLang);
     }
 
-    void stop() {
+    @Override
+    public void stop() {
         stopped = true;
+        ff.stop();
     }
 
-    /** true — готово, false — остановили */
-    boolean run() throws Exception {
-        if (st.optBoolean("done")) return true;
-        long need = (long) (duration * SR * 4 * 2 * 1.05);
-        int k = st.optInt("chunk", 0);
-        long have = voc.length() + bg.length();
-        if (dir.getUsableSpace() + have < need) {
-            throw new IOException("Мало места: на время разбора нужно около " + (need / 1048576) + " МБ");
-        }
-        chunks = Math.max(1, (int) Math.ceil(duration / CHUNK));
-        at(k, 0);
-        openModels();
-        long frame = 4L;
-        truncate(voc, (long) k * CHUNK * SR * frame);
-        truncate(bg, (long) k * CHUNK * SR * frame);
-        if (k > 0) resumeSpeech(k);
+    private File pcmFile(String track) {
+        return new File(parts, track + ".pcm");
+    }
 
-        for (; (long) k * CHUNK < duration; k++) {
-            if (stopped) return false;
-            int from = Math.max(0, k * CHUNK - MARGIN), skip = (k * CHUNK - from) * SR;
-            at(k, 0.05);
-            float[][] in = decode(from, k * CHUNK + CHUNK + MARGIN - from);
-            if (in[0].length <= skip) break;
-            at(k, 0.1);
-            float[][] s = sep.split(in[0], in[1], SR);
-            at(k, 0.5);
-            now = k;
-            int end = Math.min(skip + CHUNK * SR, in[0].length);
-            append(voc, s[0], s[1], skip, end);
-            append(bg, s[2], s[3], skip, end);
-            feed(to16k(s[0], s[1], skip, end));
-            collect(false);
-            save(k + 1, false);
-            at(k + 1, 0);
+    private File partFile(String track, int i) {
+        return new File(parts, track + "-" + i + ".m4a");
+    }
+
+    private File peaksFile(String track) {
+        return new File(dir, "peaks-" + track + ".bin");
+    }
+
+    @Override
+    public boolean run(Progress progress) throws Exception {
+        this.progress = progress;
+        if (st.optBoolean("done")) return true;
+        try {
+            return work();
+        } catch (IOException e) {
+            if (stopped) return false; // остановили посреди команды FFmpeg
+            throw e;
         }
-        if (stopped) return false;
-        vad.flush();
-        collect(true);
-        closeModels();
-        encode(voc, new File(dir, "vocals.m4a"));
-        listener.onProgress(0.97);
-        encode(bg, new File(dir, "bg.m4a"));
-        save(k, true);
-        listener.onProgress(1);
-        voc.delete();
-        bg.delete();
+    }
+
+    private boolean work() throws Exception {
+        chunks = Math.max(1, (int) Math.ceil(duration / CHUNK));
+        int k = st.optInt("chunk", 0);
+        long left = (long) ((duration - k * CHUNK) * 104000) + (160L << 20); // две дорожки: сжатые куски и итог
+        if (dir.getUsableSpace() < left) {
+            throw new IOException("Мало места: для разбора нужно ещё около " + (left >> 20) + " МБ, свободно " + (dir.getUsableSpace() >> 20) + " МБ");
+        }
+        if (!parts.isDirectory() && !parts.mkdirs()) throw new IOException("Не удалось создать папку");
+        count = st.optInt("count", 0);
+        at(k, 0);
+        if (!st.optBoolean("heardAll")) {
+            openModels();
+            // Всё, что дописали после последнего сохранения, отбрасываем.
+            truncate(linesFile, st.optLong("bytes", 0));
+            for (String t : TRACKS) {
+                truncate(pcmFile(t), (long) (k % PART) * CHUNK * SR * 4);
+                truncate(peaksFile(t), (long) k * CHUNK * PEAKS);
+            }
+            if (k > 0) resumeSpeech();
+            for (; k < chunks; k++) {
+                if (stopped) return false;
+                chunk(k);
+            }
+            if (stopped) return false;
+            vad.flush();
+            collect(true);
+            if (stopped) return false;
+            st.put("heardAll", true);
+            save(k);
+            closeModels();
+        }
+        for (int i = 0; i < TRACKS.length; i++) join(TRACKS[i], i);
+        st.put("done", true);
+        save(chunks);
+        Exporter.wipe(parts);
+        File[] old = dir.listFiles((d, n) -> n.startsWith("hear-"));
+        if (old != null) for (File f : old) f.delete();
+        progress.at(1);
         return true;
+    }
+
+    private void chunk(int k) throws Exception {
+        int from = Math.max(0, k * CHUNK - MARGIN), skip = (k * CHUNK - from) * SR;
+        int end = skip + (int) Math.round(Math.min(CHUNK, duration - k * CHUNK) * SR);
+        at(k, 0.05);
+        float[][] in = decode(from, k * CHUNK + CHUNK + MARGIN - from, end);
+        at(k, 0.1);
+        boolean silent = true;
+        for (int i = 0; i < in[0].length && silent; i += 7) silent = Math.abs(in[0][i]) < 1e-4f && Math.abs(in[1][i]) < 1e-4f;
+        float[][] s = silent ? new float[][] {in[0], in[1], in[0], in[1]} : sep.split(in[0], in[1], SR);
+        at(k, 0.5);
+        now = k;
+        for (int t = 0; t < 2; t++) {
+            append(pcmFile(TRACKS[t]), s[t * 2], s[t * 2 + 1], skip, end);
+            wave(peaksFile(TRACKS[t]), s[t * 2], s[t * 2 + 1], skip, end);
+        }
+        feed(to16k(s[0], s[1], skip, end));
+        collect(false);
+        if (stopped) return;
+        boolean full = (k + 1) % PART == 0 || k + 1 == chunks;
+        if (full) for (String t : TRACKS) {
+            File out = partFile(t, k / PART), tmp = new File(parts, "tmp.m4a");
+            ff.run("-f", "s16le", "-ar", "" + SR, "-ac", "2", "-i", pcmFile(t).getPath(), "-c:a", "aac", "-b:a", "256k", tmp.getPath());
+            if (!tmp.renameTo(out)) throw new IOException("Не удалось сохранить " + out.getName());
+        }
+        save(k + 1);
+        if (full) for (String t : TRACKS) pcmFile(t).delete();
+        at(k + 1, 0);
+    }
+
+    /** Пятиминутки → одна дорожка на весь фильм. Каждая обрезается до точного числа отсчётов, стыки не слышны. */
+    private void join(String track, int i) throws IOException {
+        File out = new File(dir, track + ".m4a"), tmp = new File(dir, "tmp-" + track + ".m4a");
+        if (out.exists() && st.optInt("joined", 0) > i) return;
+        int n = (chunks + PART - 1) / PART;
+        List<String> a = new ArrayList<>();
+        StringBuilder f = new StringBuilder(), all = new StringBuilder();
+        for (int p = 0; p < n; p++) {
+            a.add("-i");
+            a.add(partFile(track, p).getPath());
+            long len = Math.min((long) PART * CHUNK * SR, Math.round((duration - (double) p * PART * CHUNK) * SR));
+            f.append('[').append(p).append(":a]apad=whole_len=").append(len).append(",atrim=end_sample=").append(len).append(",asetpts=N/SR/TB[p").append(p).append("];");
+            all.append("[p").append(p).append(']');
+        }
+        f.append(all).append("concat=n=").append(n).append(":v=0:a=1[o]");
+        for (String x : new String[] {"-filter_complex", f.toString(), "-map", "[o]", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", tmp.getPath()}) a.add(x);
+        ff.run(duration, p -> progress.at(0.9 + 0.05 * (i + p)), a.toArray(new String[0]));
+        if (!tmp.renameTo(out)) throw new IOException("Не удалось сохранить " + out.getName());
+        try {
+            st.put("joined", i + 1);
+            save(chunks);
+        } catch (JSONException e) {
+            throw new IOException(e);
+        }
     }
 
     private int chunks, now;
 
-    /** Доля готового: k полных кусков и часть f текущего. Последние 6% — кодирование дорожек. */
+    /** Доля готового: k полных кусков и часть f текущего. Последние 10% — сборка дорожек. */
     private void at(int k, double f) {
-        listener.onProgress(Math.min(0.94, 0.94 * (k + f) / chunks));
+        progress.at(Math.min(0.9, 0.9 * (k + f) / chunks));
     }
 
     // ---------- модели ----------
@@ -226,21 +299,15 @@ final class Analyzer implements AutoCloseable {
 
     // ---------- звук ----------
 
-    private void ffmpeg(String... args) throws IOException {
-        FFmpegSession s = FFmpegKit.executeWithArguments(args);
-        if (!ReturnCode.isSuccess(s.getReturnCode())) {
-            String log = s.getAllLogsAsString();
-            throw new IOException("FFmpeg: " + (log == null ? "" : log.substring(Math.max(0, log.length() - 400))));
-        }
-    }
-
-    private float[][] decode(int from, int len) throws IOException {
-        File f = new File(dir, "chunk.pcm");
-        ffmpeg("-y", "-v", "error", "-ss", "" + from, "-i", video.getPath(), "-t", "" + len, "-vn", "-ac", "2", "-ar", "" + SR, "-f", "s16le", f.getPath());
+    /** Не меньше min отсчётов: если звук в файле кончился или повреждён, дальше идёт тишина. */
+    private float[][] decode(int from, int len, int min) throws IOException {
+        File f = new File(parts, "chunk.pcm");
+        ff.run("-ss", "" + from, "-i", video.getPath(), "-t", "" + len, "-vn", "-map", "0:a:0", "-af", "aresample=async=1:first_pts=0",
+            "-ac", "2", "-ar", "" + SR, "-f", "s16le", f.getPath());
         int n = (int) (f.length() / 4);
-        float[][] o = new float[2][n];
+        float[][] o = new float[2][Math.max(n, min)];
         byte[] b = new byte[1 << 16];
-        try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
+        try (InputStream in = new FileInputStream(f)) {
             int i = 0, r;
             while (i < n && (r = readFully(in, b)) > 0) {
                 for (int p = 0; p + 3 < r && i < n; p += 4, i++) {
@@ -251,6 +318,20 @@ final class Analyzer implements AutoCloseable {
         }
         f.delete();
         return o;
+    }
+
+    /** Волна дорожки: максимум громкости за каждую сотую секунды, дописывается в конец файла */
+    private static void wave(File f, float[] l, float[] r, int a, int b) throws IOException {
+        int win = SR / PEAKS;
+        byte[] o = new byte[(b - a + win - 1) / win];
+        for (int j = 0; j < o.length; j++) {
+            float m = 0;
+            for (int i = a + j * win; i < Math.min(b, a + (j + 1) * win); i++) m = Math.max(m, Math.abs(l[i] + r[i]) * 0.5f);
+            o[j] = (byte) Math.min(255, m * 255);
+        }
+        try (FileOutputStream out = new FileOutputStream(f, true)) {
+            out.write(o);
+        }
     }
 
     private static int readFully(InputStream in, byte[] b) throws IOException {
@@ -281,12 +362,6 @@ final class Analyzer implements AutoCloseable {
 
     private static int pcm(float v) {
         return Math.round(Math.max(-1f, Math.min(1f, v)) * 32767f);
-    }
-
-    private void encode(File pcm, File out) throws IOException {
-        File t = new File(dir, "tmp-" + out.getName());
-        ffmpeg("-y", "-v", "error", "-f", "s16le", "-ar", "" + SR, "-ac", "2", "-i", pcm.getPath(), "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", t.getPath());
-        if (!t.renameTo(out)) throw new IOException("Не удалось сохранить " + out.getName());
     }
 
     private static float[] lowpass() {
@@ -346,25 +421,13 @@ final class Analyzer implements AutoCloseable {
 
     private long vadStart; // с какого отсчёта VAD начал слушать (не ноль после продолжения)
 
-    /** После перезапуска: дослушать речь от конца последней готовой реплики до текущей минуты. */
-    private void resumeSpeech(int k) throws IOException {
-        long endAll = (long) k * CHUNK;
-        double from = Math.max(st.optDouble("heard", 0), endAll - 80);
-        int a = (int) (from * SR);
-        int n = (int) (endAll * SR - a);
-        histStart = vadStart = lastEnd = Math.round(from * SR16);
-        if (n <= 0) return;
-        float[] l = new float[n], r = new float[n];
-        byte[] b = new byte[n * 4];
-        try (RandomAccessFile f = new RandomAccessFile(voc, "r")) {
-            f.seek(a * 4L);
-            f.readFully(b);
-        }
-        for (int i = 0; i < n; i++) {
-            l[i] = (short) ((b[i * 4] & 255) | b[i * 4 + 1] << 8) / 32768f;
-            r[i] = (short) ((b[i * 4 + 2] & 255) | b[i * 4 + 3] << 8) / 32768f;
-        }
-        feed(to16k(l, r, 0, n));
+    /** После перезапуска: дослушать речь от конца последней готовой реплики до текущего куска. */
+    private void resumeSpeech() throws IOException {
+        histStart = vadStart = lastEnd = st.optLong("hearFrom", 0);
+        byte[] b = Files.readAllBytes(new File(dir, st.optString("hear")).toPath());
+        float[] x = new float[b.length / 2];
+        for (int i = 0; i < x.length; i++) x[i] = (short) ((b[i * 2] & 255) | b[i * 2 + 1] << 8) / 32768f;
+        feed(x);
     }
 
     private void collect(boolean last) throws JSONException {
@@ -460,7 +523,8 @@ final class Analyzer implements AutoCloseable {
         o.put("text", text);
         float[] x = java.util.Arrays.copyOfRange(p.x, (int) (a * SR16), Math.min(p.x.length, (int) (b * SR16)));
         if (x.length > SR16 / 2) o.put("e", print(x));
-        lines.put(o);
+        fresh.append(o).append('\n');
+        count++;
     }
 
     /** Отпечаток голоса: нормированный вектор, сжатый до байта на число */
@@ -478,20 +542,42 @@ final class Analyzer implements AutoCloseable {
         return Base64.encodeToString(o, Base64.NO_WRAP);
     }
 
-    private void save(int chunk, boolean done) throws IOException, JSONException {
+    /** Порядок важен: сначала данные, последним — состояние, которое на них ссылается. */
+    private void save(int chunk) throws IOException, JSONException {
+        if (fresh.length() > 0) {
+            try (FileOutputStream o = new FileOutputStream(linesFile, true)) {
+                o.write(fresh.toString().getBytes(StandardCharsets.UTF_8));
+                o.getFD().sync();
+            }
+            fresh.setLength(0);
+        }
+        String old = st.optString("hear"), name = "hear-" + chunk + ".pcm";
+        if (!st.optBoolean("heardAll")) {
+            // Пока язык не ясен, реплики ждут: при продолжении их надо услышать заново.
+            long from = Math.max(histStart, waiting.isEmpty() ? lastEnd : Math.round(waiting.get(0).t0 * SR16));
+            int a = (int) (from - histStart);
+            byte[] b = new byte[Math.max(0, hist.length - a) * 2];
+            for (int i = 0; i < b.length / 2; i++) {
+                int v = pcm(hist[a + i]);
+                b[i * 2] = (byte) v;
+                b[i * 2 + 1] = (byte) (v >> 8);
+            }
+            Files.write(new File(dir, name).toPath(), b);
+            st.put("hear", name);
+            st.put("hearFrom", from);
+        }
+        st.put("format", FORMAT);
         st.put("chunk", chunk);
+        st.put("progress", Math.min(0.9, 0.9 * chunk / chunks));
         st.put("lang", lang);
-        // Пока язык не ясен, реплики ждут: при продолжении их надо услышать заново.
-        double heard = waiting.isEmpty() ? lastEnd / (double) SR16 : waiting.get(0).t0;
-        st.put("heard", heard);
-        st.put("lines", lines);
-        st.put("len", CHUNK);
-        st.put("done", done);
+        st.put("count", count);
+        st.put("bytes", linesFile.length());
         File t = new File(state.getPath() + ".tmp");
         try (FileOutputStream o = new FileOutputStream(t)) {
             o.write(st.toString().getBytes(StandardCharsets.UTF_8));
             o.getFD().sync();
         }
         if (!t.renameTo(state)) throw new IOException("Не удалось сохранить разбор");
+        if (!old.isEmpty() && !old.equals(st.optString("hear"))) new File(dir, old).delete();
     }
 }

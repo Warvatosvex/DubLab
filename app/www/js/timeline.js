@@ -1,7 +1,7 @@
 // Волны на Canvas. Рисуется только видимое окно; курсор стоит на месте,
 // лента едет под ним: провёл пальцем — перемотал.
 import { clamp, fmt } from './util.js';
-import { charOf, isDubbed, takeStart, bgGain, NONAME } from './model.js';
+import { charOf, isDubbed, takeStart, bgGain, NONAME, GREY, lowerBound, segsAt } from './model.js';
 
 const STEP = 3;                       // шаг огибающей, px
 const MIN = 0.12, MAX = 420;          // пикселей на секунду
@@ -21,7 +21,7 @@ export class Timeline {
     this.bind();
   }
   open(p, engine, { speech, bg }) {
-    this.p = p; this.e = engine; this.speech = speech; this.bg = bg; this.takePeaks.clear(); this.resize(); this.changed();
+    this.p = p; this.e = engine; this.speech = speech; this.bg = bg; this.takePeaks.clear(); if (this.last !== p.id) { this.last = p.id; this.pps = 46; } this.resize(); this.changed();
   }
   changed() { this.dirty = true; this.mapDirty = true; }
   resize() {
@@ -36,12 +36,8 @@ export class Timeline {
   x(t) { return (t - this.e.t) * this.pps + this.ax; }
   time(x) { return this.e.t + (x - this.ax) / this.pps; }
 
-  /** Первая реплика, которая может быть видна с момента t (список отсортирован по t0) */
-  first(t) {
-    const s = this.p.segs; let a = 0, b = s.length;
-    while (a < b) { const m = (a + b) >> 1; if (s[m].t0 < t - 30) a = m + 1; else b = m; }
-    return a;
-  }
+  /** Первая реплика, которая может быть видна с момента t */
+  first(t) { return lowerBound(this.p.segs, t - 30); }
 
   // ---------- рисование ----------
   frame(now) {
@@ -83,11 +79,13 @@ export class Timeline {
 
     const vis = [];
     for (let i = this.first(ta); i < p.segs.length && p.segs[i].t0 < tb; i++) if (p.segs[i].t1 > ta || isDubbed(p.segs[i])) vis.push(p.segs[i]);
+    const cs = new Map(p.characters.map(c => [c.id, c])), none = { name: NONAME, color: GREY }, charOf = (_, s) => cs.get(s.ch) || none;
+    const fine = this.pps > 4; // издалека реплики уже пикселя: без скруглений и пустых мест
     const faded = s => this.filter && this.filter !== s.ch;
 
     // Оригинал: подложки реплик, затем волна в цвет говорящего
     const [sy, sh] = LANES.speech;
-    for (const s of vis) {
+    if (fine) for (const s of vis) {
       const on = s.id === this.sel, ww = Math.max(2, (s.t1 - s.t0) * this.pps - 1);
       g.fillStyle = charOf(p, s).color; g.globalAlpha = (faded(s) ? 0.05 : 0.13) + (on ? 0.14 : 0);
       this.rect(this.x(s.t0), sy, ww, sh, 8); g.fill();
@@ -102,7 +100,7 @@ export class Timeline {
     // Имена: только настоящие, безымянный голос узнаётся по серому цвету
     g.font = '650 11.5px Onest, sans-serif'; g.textBaseline = 'top';
     let edge = -99;
-    for (const s of vis) {
+    if (fine) for (const s of vis) {
       const ch = charOf(p, s); if (ch.name === NONAME) continue;
       const x0 = Math.max(this.x(s.t0), 0), room = this.x(s.t1) - x0, tw = g.measureText(ch.name).width;
       if (tw > room || x0 < edge) continue; // обрезанных имён не бывает: не влезло — не пишем
@@ -114,12 +112,12 @@ export class Timeline {
     for (const s of vis) {
       if (!s.dub) continue;
       const c = charOf(p, s).color;
-      if (!s.take) { if (!faded(s)) { g.fillStyle = c; g.globalAlpha = 0.07; this.rect(this.x(s.t0), dy, Math.max(3, (s.t1 - s.t0) * this.pps - 1), dh, 8); g.fill(); g.globalAlpha = 1; } continue; }
+      if (!s.take) { if (fine && !faded(s)) { g.fillStyle = c; g.globalAlpha = 0.07; this.rect(this.x(s.t0), dy, Math.max(3, (s.t1 - s.t0) * this.pps - 1), dh, 8); g.fill(); g.globalAlpha = 1; } continue; }
       const a = takeStart(s), x0 = this.x(a), ww = Math.max(3, s.take.dur * this.pps);
       if (x0 > w || x0 + ww < 0) continue;
       g.fillStyle = c; g.globalAlpha = 0.2; this.rect(x0, dy, ww, dh, 8); g.fill(); g.globalAlpha = 1;
       if (s.id === this.sel) { g.strokeStyle = c; g.lineWidth = 1.5; g.stroke(); }
-      const pk = this.cb.takePeaks(s);
+      const pk = fine && this.cb.takePeaks(s);
       if (pk && this.wave(pk, a, s.take.dur, LANES.dub, a)) { g.fillStyle = c; g.fill(); }
     }
 
@@ -135,7 +133,7 @@ export class Timeline {
     }
 
     // Ручки выбранной реплики
-    const s = this.sel && p.segs.find(q => q.id === this.sel);
+    const s = this.sel && vis.find(q => q.id === this.sel);
     if (s) {
       g.fillStyle = '#fff';
       for (const t of [s.t0, s.t1]) { this.rect(this.x(t) - 2.5, sy + sh / 2 - 12, 5, 24, 2.5); g.fill(); }
@@ -145,7 +143,7 @@ export class Timeline {
   }
 
   ruler(ta, tb) {
-    const g = this.g, steps = [0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600], st = steps.find(s => s * this.pps > 58) || 600;
+    const g = this.g, steps = [0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200], st = steps.find(s => s * this.pps > 58) || 1800;
     g.font = '500 10px Onest, sans-serif'; g.textBaseline = 'top'; g.fillStyle = '#8a92a1';
     for (let t = Math.max(0, Math.ceil(ta / st) * st); t <= Math.min(tb, this.p.duration); t += st) {
       const x = this.x(t); g.fillRect(x, 14, 1, 5); g.fillText(fmt(t, st < 1), x + 4, 3);
@@ -226,7 +224,7 @@ export class Timeline {
     const t = this.time(x), inLane = ([a, b]) => y >= a - 2 && y < a + b + 4, p = this.p;
     const sel = this.sel && p.segs.find(s => s.id === this.sel);
     if (y >= NAME_Y - 4 && y < LANES.speech[0]) {
-      const s = p.segs.find(q => t >= q.t0 && t <= q.t1);
+      const s = segsAt(p, t)[0];
       if (s) return { kind: 'name', seg: s };
     }
     if (y >= NAME_Y - 2 && y < LANES.speech[0] + LANES.speech[1] + 3) {
@@ -236,7 +234,7 @@ export class Timeline {
           ? { kind: 'edge', seg: sel, drag: d => { sel.t0 = clamp(a + d, 0, b - 0.2); if (sel.take) sel.take.offset = off + a - sel.t0; } }
           : { kind: 'edge', seg: sel, drag: d => { sel.t1 = clamp(b + d, a + 0.2, p.duration); } };
       }
-      const s = p.segs.find(q => t >= q.t0 && t <= q.t1);
+      const s = segsAt(p, t)[0];
       return s && { kind: 'seg', seg: s };
     }
     if (inLane(LANES.dub)) {

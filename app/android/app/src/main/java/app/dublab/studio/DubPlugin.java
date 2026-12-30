@@ -2,12 +2,10 @@ package app.dublab.studio;
 
 import android.app.Activity;
 import android.content.ContentResolver;
-import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.WindowManager;
@@ -24,6 +22,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
 
 /**
  * Всё, чего не умеет WebView: выбор файла без загрузки в память, FFmpeg,
@@ -121,15 +122,48 @@ public class DubPlugin extends Plugin {
     @PluginMethod
     public void remove(PluginCall call) {
         async(call, () -> {
-            deleteTree(resolve(call.getString("path")));
+            Exporter.wipe(resolve(call.getString("path")));
             call.resolve();
         });
     }
 
-    private void deleteTree(File f) {
-        File[] kids = f.listFiles();
-        if (kids != null) for (File k : kids) deleteTree(k);
-        f.delete();
+    @PluginMethod
+    public void move(PluginCall call) {
+        async(call, () -> {
+            if (!resolve(call.getString("from")).renameTo(resolveForWrite(call.getString("to")))) throw new IOException("Не удалось переместить файл");
+            call.resolve();
+        });
+    }
+
+    /** Удалить папки проектов, которых нет в списке: остаются, если приложение закрыли посреди копирования. */
+    @PluginMethod
+    public void tidy(PluginCall call) {
+        async(call, () -> {
+            List<String> keep = call.getArray("keep").toList();
+            File[] dirs = new File(root(), "projects").listFiles();
+            if (dirs != null) for (File d : dirs) if (!keep.contains(d.getName())) Exporter.wipe(d);
+            call.resolve();
+        });
+    }
+
+    /** Сырой звук s16 моно → огибающая, 100 значений в секунду. Читается потоком, файл raw удаляется. */
+    @PluginMethod
+    public void peaks(PluginCall call) {
+        async(call, () -> {
+            File raw = resolve(call.getString("raw"));
+            int win = call.getInt("rate", 8000) / 100 * 2;
+            try (InputStream in = new BufferedInputStream(new FileInputStream(raw), 1 << 18);
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(resolveForWrite(call.getString("out"))))) {
+                byte[] b = new byte[win];
+                for (int n; (n = in.readNBytes(b, 0, win)) > 1; ) {
+                    int m = 0;
+                    for (int i = 0; i + 1 < n; i += 2) m = Math.max(m, Math.abs((short) ((b[i] & 255) | b[i + 1] << 8)));
+                    out.write(Math.min(255, m * 255 / 32768));
+                }
+            }
+            raw.delete();
+            call.resolve();
+        });
     }
 
     // ---------- выбор файла ----------
@@ -176,8 +210,9 @@ public class DubPlugin extends Plugin {
                 }
             }
             File dest = resolveForWrite(call.getString("dest"));
-            if (size > 0 && size * 2 > root().getUsableSpace()) {
-                throw new IOException("Мало места: нужно около " + (size * 2 / 1048576) + " МБ свободной памяти");
+            long need = size + (600L << 20); // копия фильма и временные файлы разбора
+            if (size > 0 && need > root().getUsableSpace()) {
+                throw new IOException("Мало места: нужно около " + (need >> 20) + " МБ, свободно " + (root().getUsableSpace() >> 20) + " МБ");
             }
             try (InputStream in = cr.openInputStream(uri); OutputStream os = new FileOutputStream(dest)) {
                 if (in == null) throw new IOException("Файл не читается");
@@ -191,7 +226,7 @@ public class DubPlugin extends Plugin {
     }
 
     private void copy(InputStream in, OutputStream out, long total, String id) throws IOException {
-        byte[] buf = new byte[1 << 16];
+        byte[] buf = new byte[1 << 20];
         long done = 0, last = 0;
         int n;
         while ((n = in.read(buf)) > 0) {
@@ -267,71 +302,71 @@ public class DubPlugin extends Plugin {
         });
     }
 
-    // ---------- разбор на устройстве ----------
+    // ---------- разбор и экспорт в фоне ----------
 
     @Override
     public void load() {
-        AnalyzeService.events = (id, status, p, error) -> {
+        WorkService.events = (kind, id, status, p, error) -> {
             JSObject e = new JSObject();
             e.put("id", id);
             e.put("status", status);
             e.put("p", p);
             e.put("error", error);
-            notifyListeners("analysis", e);
+            notifyListeners(kind, e);
         };
     }
 
-    /** Начать или продолжить разбор. Результат копится в dir/analysis.json. */
+    /** Начать или продолжить разбор. Результат копится в папке проекта: analysis.json и lines.jsonl. */
     @PluginMethod
     public void analyze(PluginCall call) {
         try {
-            AnalyzeService.submit(getContext(), call.getString("id"), resolve(call.getString("dir")), resolve(call.getString("video")),
-                call.getDouble("duration", 0.0), call.getString("lang", "auto"));
+            File dir = resolve(call.getString("dir")), video = resolve(call.getString("video"));
+            double duration = call.getDouble("duration", 0.0);
+            String lang = call.getString("lang", "auto");
+            Context app = getContext().getApplicationContext();
+            WorkService.submit(app, WorkService.ANALYZE, call.getString("id"), call.getString("title", "DubLab"), () -> new Analyzer(app, dir, video, duration, lang));
             call.resolve();
         } catch (Exception e) {
             call.reject(e.getMessage());
         }
     }
 
+    /** steps: [{args, duration, weight}]; место результата в args обозначено @OUT@ */
     @PluginMethod
-    public void analyzeCancel(PluginCall call) {
-        String id = call.getString("id");
+    public void exportStart(PluginCall call) {
+        try {
+            JSONArray steps = new JSONArray(call.getString("steps"));
+            File tmp = resolve(call.getString("tmp")), video = resolve(call.getString("video"));
+            String name = call.getString("name", "dub.mp4");
+            // Картинка копируется один раз; сведённый звук — до 140 КБ на секунду
+            long need = video.length() + (long) (call.getDouble("duration", 0.0) * 140000) + (200L << 20);
+            Context app = getContext().getApplicationContext();
+            WorkService.submit(app, WorkService.EXPORT, call.getString("id"), call.getString("title", "DubLab"), () -> new Exporter(app, steps, tmp, name, need));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(e.getMessage());
+        }
+    }
+
+    /** Остановить работу и дождаться, пока она отпустит файлы */
+    @PluginMethod
+    public void workCancel(PluginCall call) {
+        String kind = call.getString("kind"), id = call.getString("id");
         async(call, () -> {
-            AnalyzeService.cancel(id);
-            for (int i = 0; i < 600 && AnalyzeService.busy(id); i++) Thread.sleep(100);
+            WorkService.cancel(kind, id);
+            for (int i = 0; i < 900 && WorkService.busy(kind, id); i++) Thread.sleep(100);
             call.resolve();
         });
     }
 
-    // ---------- галерея и экран ----------
-
     @PluginMethod
-    public void saveToGallery(PluginCall call) {
-        async(call, () -> {
-            File f = resolve(call.getString("path"));
-            ContentResolver cr = getContext().getContentResolver();
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.Video.Media.DISPLAY_NAME, call.getString("name", "dub.mp4"));
-            v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-            v.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/DubLab");
-            v.put(MediaStore.Video.Media.IS_PENDING, 1);
-            Uri uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
-            if (uri == null) throw new IOException("Галерея не приняла файл");
-            try {
-                try (InputStream in = new FileInputStream(f); OutputStream os = cr.openOutputStream(uri)) {
-                    if (os == null) throw new IOException("Галерея не приняла файл");
-                    copy(in, os, f.length(), "gallery");
-                }
-                v.clear();
-                v.put(MediaStore.Video.Media.IS_PENDING, 0);
-                cr.update(uri, v, null, null);
-            } catch (Exception e) {
-                cr.delete(uri, null, null);
-                throw e;
-            }
-            call.resolve();
-        });
+    public void workPercent(PluginCall call) {
+        JSObject r = new JSObject();
+        r.put("percent", WorkService.percent(call.getString("kind"), call.getString("id")));
+        call.resolve(r);
     }
+
+    // ---------- экран ----------
 
     @PluginMethod
     public void keepAwake(PluginCall call) {

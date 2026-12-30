@@ -19,6 +19,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -54,33 +55,153 @@ public class DeviceTest {
         return new JSONObject(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
     }
 
-    /** Разбор прервали после первого куска: второй запуск продолжает и ничего не теряет. */
+    private static void ff(String... args) throws Exception {
+        new Ff().run(args);
+    }
+
+    private static double seconds(File f) throws Exception {
+        android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
+        r.setDataSource(f.getPath());
+        double d = Long.parseLong(r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)) / 1000.0;
+        r.release();
+        return d;
+    }
+
+    private static long memory() {
+        android.os.Debug.MemoryInfo m = new android.os.Debug.MemoryInfo();
+        android.os.Debug.getMemoryInfo(m);
+        return m.getTotalPss() / 1024;
+    }
+
+    /** Шесть минут: стык пятиминутных кусков, остановка на середине и продолжение без потерь и дублей. */
     @Test
     public void resumesAfterStop() throws Exception {
-        File video = sample("resume/video.mp4"), dir = video.getParentFile();
-        final Analyzer[] first = new Analyzer[1];
-        first[0] = new Analyzer(ctx, dir, video, 71.8, "auto", p -> {
-            if (p > 0.35) first[0].stop();
-        });
-        assertFalse(first[0].run());
-        first[0].close();
-        int half = json(new File(dir, "analysis.json")).getJSONArray("lines").length();
+        File one = sample("resume/one.mp4"), dir = one.getParentFile(), video = new File(dir, "video.mp4");
+        ff("-stream_loop", "4", "-i", one.getPath(), "-c", "copy", "-t", "355", video.getPath());
+        Analyzer first = new Analyzer(ctx, dir, video, 355, "auto");
+        assertFalse(first.run(p -> {
+            if (p > 0.55) first.stop();
+        }));
+        first.close();
+        JSONObject half = json(new File(dir, "analysis.json"));
+        long[] peak = {0};
+        double[] from = {-1};
         long t = System.nanoTime();
-        try (Analyzer second = new Analyzer(ctx, dir, video, 71.8, "auto", p -> {})) {
-            assertTrue(second.run());
+        try (Analyzer second = new Analyzer(ctx, dir, video, 355, "auto")) {
+            assertTrue(second.run(p -> {
+                if (from[0] < 0) from[0] = p;
+                peak[0] = Math.max(peak[0], memory());
+            }));
         }
         JSONObject st = json(new File(dir, "analysis.json"));
-        JSONArray lines = st.getJSONArray("lines");
-        say("resume: lines " + half + " -> " + lines.length() + ", lang " + st.getString("lang") + ", tail " + (System.nanoTime() - t) / 1000000 + " ms");
-        assertTrue(half > 3 && lines.length() > half && lines.length() < 32);
+        List<String> rows = Files.readAllLines(new File(dir, "lines.jsonl").toPath());
+        say("resume: chunk " + half.getInt("chunk") + ", lines " + half.getInt("count") + " -> " + rows.size() + ", continued from " + Math.round(from[0] * 100) + "%, tail " + (System.nanoTime() - t) / 1000000 + " ms, memory " + peak[0] + " MB");
+        assertEquals(rows.size(), st.getInt("count"));
+        assertTrue(from[0] > 0.4 && rows.size() > 100 && rows.size() < 145);
         double prev = 0;
-        for (int i = 0; i < lines.length(); i++) {
-            double t0 = lines.getJSONObject(i).getDouble("t0");
-            assertTrue("реплики идут по порядку", t0 >= prev - 0.05);
-            prev = t0;
+        int goats = 0;
+        for (String r : rows) {
+            JSONObject l = new JSONObject(r);
+            assertTrue("реплики идут по порядку: " + r.substring(0, 60), l.getDouble("t0") >= prev - 0.05);
+            prev = l.getDouble("t0");
+            if (l.getString("text").contains("сидит на крыше")) goats++;
         }
-        assertTrue(new File(dir, "bg.m4a").length() > 300000);
-        assertFalse(new File(dir, "voc.pcm").exists());
+        assertEquals("фраза про козу звучит один раз в каждом из пяти повторов", 5, goats);
+        for (String track : new String[] {"bg", "vocals"}) {
+            assertEquals(355, seconds(new File(dir, track + ".m4a")), 0.1);
+            assertEquals(35500, new File(dir, "peaks-" + track + ".bin").length(), 2);
+        }
+        assertFalse(new File(dir, "parts").exists());
+        Exporter.wipe(dir);
+    }
+
+    /** Файл тяжелее 2 ГБ: страница получает байты из самого конца. */
+    @Test
+    public void servesHugeFile() throws Exception {
+        File f = new File(ctx.getFilesDir(), "huge.mp4");
+        long at = 2_900_000_000L;
+        try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(f, "rw")) {
+            r.setLength(3_000_000_000L);
+            r.seek(at);
+            r.write("КОЗА".getBytes(StandardCharsets.UTF_8));
+        }
+        try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
+            until(a, "главный экран", "document.querySelector('.new') && window.dublabImport", 60);
+            js(a, "window.__r = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { const d = r.body.getReader(), x = await d.read(); d.cancel(); window.__r = r.status + ' ' + new TextDecoder().decode(x.value.slice(0, 8)) + ' ' + r.headers.get('content-range'); }).catch(e => { window.__r = String(e); })");
+            until(a, "ответ", "window.__r", 60);
+            String r = js(a, "window.__r");
+            say("huge: " + r);
+            assertTrue(r, r.contains("206 КОЗА") && r.contains("/3000000000"));
+        } finally {
+            f.delete();
+        }
+    }
+
+    /** Двухчасовой фильм: открыть, прокрутить, собрать свёрнутым приложением. */
+    @Test
+    public void twoHours() throws Exception {
+        File one = sample("projects/long/one.mp4"), dir = one.getParentFile();
+        String d = "7200";
+        ff("-stream_loop", "105", "-i", one.getPath(), "-c", "copy", "-t", d, "-movflags", "+faststart", new File(dir, "video.mp4").getPath());
+        ff("-i", new File(dir, "video.mp4").getPath(), "-vn", "-c", "copy", new File(dir, "bg.m4a").getPath());
+        Files.copy(new File(dir, "bg.m4a").toPath(), new File(dir, "vocals.m4a").toPath());
+        ff("-f", "lavfi", "-i", "sine=1500:r=48000:d=2", new File(dir, "take.wav").getPath());
+        one.delete();
+        byte[] pk = new byte[720000];
+        for (int i = 0; i < pk.length; i++) pk[i] = (byte) (Math.abs(Math.sin(i / 40.0)) * 200);
+        for (String n : new String[] {"mix", "bg", "vocals"}) Files.write(new File(dir, "peaks-" + n + ".bin").toPath(), pk);
+        JSONArray segs = new JSONArray();
+        for (int i = 0; i < 2500; i++) {
+            JSONObject s = new JSONObject().put("id", "s" + i).put("t0", 2 + i * 2.87).put("t1", 4 + i * 2.87).put("text", "Реплика фильма, которую надо озвучить").put("ch", "c" + i % 9).put("dub", true);
+            s.put("take", i % 4 == 0 ? new JSONObject().put("path", "projects/long/take.wav").put("offset", 0).put("dur", 2).put("gain", 1).put("peaks", "QEBAQEBA") : JSONObject.NULL);
+            segs.put(s);
+        }
+        JSONArray cs = new JSONArray();
+        for (int i = 0; i < 9; i++) cs.put(new JSONObject().put("id", "c" + i).put("name", "Герой" + (char) ('А' + i)).put("color", "#4fb8ff"));
+        JSONObject p = new JSONObject().put("v", 1).put("ver", 4).put("id", "long").put("name", "Длинный фильм").put("duration", 7200).put("hasAudio", true).put("stems", true)
+            .put("video", "projects/long/video.mp4").put("characters", cs).put("segs", segs).put("sfx", new JSONArray())
+            .put("an", new JSONObject().put("status", "done").put("ver", 4)).put("mix", new JSONObject().put("bg", 1).put("bgOn", true).put("voice", 1).put("duck", 0.15));
+        Files.write(new File(dir, "project.json").toPath(), p.toString().getBytes(StandardCharsets.UTF_8));
+        File index = new File(ctx.getFilesDir(), "index.json");
+        Files.write(index.toPath(), new JSONArray().put(new JSONObject().put("id", "long").put("name", "Длинный фильм").put("duration", 7200).put("updated", 1).put("lines", 2500).put("dubbed", 625).put("names", new JSONArray())).toString().getBytes(StandardCharsets.UTF_8));
+        try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
+            until(a, "проект в списке", "document.querySelector('.proj')", 60);
+            long t = System.nanoTime();
+            js(a, "document.querySelector('.proj button').click()");
+            until(a, "редактор", "!document.querySelector('#editor').hidden && document.querySelector('.ln')", 60);
+            say("2h editor in " + (System.nanoTime() - t) / 1000000 + " ms, rows " + js(a, "document.querySelectorAll('.ln').length"));
+            js(a, "window.__f = null; (async () => { const w = document.querySelector('#work'), f = []; let last = performance.now(); for (let i = 0; i < 120; i++) { w.scrollTop = w.scrollHeight * i / 120; await new Promise(requestAnimationFrame); const n = performance.now(); f.push(n - last); last = n; } f.sort((a, b) => a - b); window.__f = 'p50 ' + f[60].toFixed(0) + ' p95 ' + f[114].toFixed(0) + ' ms, rows ' + document.querySelectorAll('.ln').length; })()");
+            until(a, "прокрутка", "window.__f", 60);
+            say("2h scroll: " + js(a, "window.__f"));
+            t = System.nanoTime();
+            js(a, "document.querySelector('#export').click()");
+            until(a, "окно экспорта", "document.querySelector('#sheet .btn.main')", 10);
+            js(a, "document.querySelector('#sheet .btn.main').click()");
+            until(a, "экспорт пошёл", "/Экспорт [1-9]/.test(document.querySelector('#export').textContent)", 120);
+            a.moveToState(androidx.lifecycle.Lifecycle.State.CREATED); // приложение свернули
+            long peak = 0;
+            for (int i = 0; i < 1500 && WorkService.busy(WorkService.EXPORT, "long"); i++) {
+                peak = Math.max(peak, memory());
+                Thread.sleep(1000);
+            }
+            assertFalse("экспорт закончился в фоне", WorkService.busy(WorkService.EXPORT, "long"));
+            say("2h export in " + (System.nanoTime() - t) / 1000000000 + " s, memory " + peak + " MB, " + gallery("Длинный фильм", 7200000));
+            a.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
+            assertFalse(new File(dir, "mix").exists());
+        } finally {
+            Exporter.wipe(dir);
+            index.delete();
+        }
+    }
+
+    private String gallery(String name, long ms) {
+        try (Cursor c = ctx.getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                new String[] {MediaStore.Video.Media.DISPLAY_NAME, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE},
+                MediaStore.Video.Media.DISPLAY_NAME + " LIKE ?", new String[] {name + "%"}, null)) {
+            assertTrue("ролик есть в галерее", c.moveToFirst());
+            assertTrue("длина " + c.getLong(1), Math.abs(c.getLong(1) - ms) < 700);
+            return "gallery: " + c.getString(0) + ", " + c.getLong(1) + " ms, " + c.getLong(2) + " bytes";
+        }
     }
 
     private String js(ActivityScenario<MainActivity> a, String code) throws Exception {
@@ -125,7 +246,7 @@ public class DeviceTest {
             }
             say("percent " + seen + "last " + last + ", editor in " + (System.nanoTime() - t) / 1000000 + " ms");
             assertTrue("редактор открылся на " + last + "%", last >= 99);
-            assertEquals("в редакторе сразу все реплики", "true", js(a, "document.querySelectorAll('.ln').length > 15"));
+            assertEquals("в редакторе сразу все реплики", "true", js(a, "parseInt(document.querySelector('.chip i').textContent) > 15"));
             Thread.sleep(2500);
 
             JSONObject p = json(new File(ctx.getFilesDir(), "projects/test/project.json"));
@@ -161,12 +282,6 @@ public class DeviceTest {
             js(a, "document.querySelector('#sheet .btn.main').click()");
             until(a, "видео в галерее", "/Видео в галерее/.test(document.querySelector('#sheet').textContent)", 180);
         }
-        try (Cursor c = ctx.getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                new String[] {MediaStore.Video.Media.DISPLAY_NAME, MediaStore.Video.Media.DURATION, MediaStore.Video.Media.SIZE}, null, null, null)) {
-            assertEquals(1, c.getCount());
-            c.moveToFirst();
-            say("gallery: " + c.getString(0) + ", " + c.getLong(1) + " ms, " + c.getLong(2) + " bytes");
-            assertTrue(Math.abs(c.getLong(1) - 71800) < 700);
-        }
+        say(gallery("Коза на крыше", 71800));
     }
 }

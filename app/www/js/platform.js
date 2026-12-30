@@ -13,6 +13,7 @@ export async function init() {
   root = (await Dub.info()).root;
   Dub.addListener('progress', e => listeners.get(e.id)?.(e.p));
   Dub.addListener('analysis', e => onAnalysis?.(e));
+  Dub.addListener('export', e => onExport?.(e));
 }
 
 async function withProgress(id, cb, fn) {
@@ -115,12 +116,19 @@ export function ffmpeg(args, duration, onProgress) {
   const id = 'ff' + (++ffSeq);
   return withProgress(id, onProgress, () => Dub.ffmpeg({ id, duration, args: ['-y', '-hide_banner', ...args] }));
 }
-export const ffmpegCancel = () => Dub?.ffmpegCancel();
-export const saveToGallery = (path, name) => Dub.saveToGallery({ path, name });
+export const move = (from, to) => Dub.move({ from, to });
+export const freeSpace = async () => (await Dub.info()).free;
+/** Сырой звук → файл волны; считает Android потоком, в память страницы звук не попадает */
+export const peaksOf = (raw, out, rate) => Dub.peaks({ raw, out, rate });
+export const tidy = async keep => { try { await Dub?.tidy({ keep }); } catch { /* мусор уберём в другой раз */ } };
 export async function keepAwake(on) { try { await Dub?.keepAwake({ on }); } catch { /* не критично */ } }
 
-// ---------- разбор речи на устройстве ----------
-let onAnalysis = null;
+// ---------- разбор и экспорт в фоне ----------
+let onAnalysis = null, onExport = null;
 export const listenAnalysis = f => { onAnalysis = f; };
-export const analyze = (id, folder, video, duration, lang) => Dub.analyze({ id, dir: folder, video, duration, lang });
-export const analyzeCancel = async id => { await Dub?.analyzeCancel({ id }); };
+export const listenExport = f => { onExport = f; };
+export const analyze = (id, title, folder, video, duration, lang) => Dub.analyze({ id, title, dir: folder, video, duration, lang });
+export const analyzeCancel = async id => { await Dub?.workCancel({ kind: 'analysis', id }); };
+export const exportStart = o => Dub.exportStart({ ...o, steps: JSON.stringify(o.steps) });
+export const exportCancel = async id => { await Dub?.workCancel({ kind: 'export', id }); };
+export const exportPercent = async id => (await Dub?.workPercent({ kind: 'export', id }))?.percent ?? -1;
