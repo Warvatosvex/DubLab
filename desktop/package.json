@@ -1,0 +1,27 @@
+{
+  "name": "dublab-desktop",
+  "productName": "DubLab",
+  "version": "0.6.0",
+  "description": "Переозвучка серий и фильмов",
+  "author": "DubLab",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "html": "node build-html.mjs",
+    "exe": "node prepare.mjs && electron-builder --win --x64 --publish never"
+  },
+  "dependencies": {
+    "@ffprobe-installer/ffprobe": "^2.1.2",
+    "ffmpeg-static": "5.3.0",
+    "sherpa-onnx-node": "2.0.4"
+  },
+  "devDependencies": {
+    "@mediabunny/aac-encoder": "1.66.8",
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "mediabunny": "1.66.8",
+    "playwright-core": "^1.50.0"
+  }
+}

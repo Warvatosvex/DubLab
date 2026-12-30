@@ -317,6 +317,7 @@ export class Coop {
   async prepare(wantPic) {
     const p = this.p, r = this.r; if (r?.role !== 'host') return; if (wantPic) this.pic = true;
     if (await this.peaksPath() && this.p === p) this.files.peaks = 1;
+    if (!P.isNative) this.files.sound = { error: 1 }; // в браузере копию сцены сделать нечем
     this.say(); if (this.preparing || !P.isNative) return; this.preparing = true;
     try {
       if (p.hasAudio) await this.make('sound', p);

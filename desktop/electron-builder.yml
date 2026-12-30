@@ -1,0 +1,28 @@
+appId: app.dublab.studio
+productName: DubLab
+directories: { output: dist }
+asar: false
+files:
+  - main.cjs
+  - preload.cjs
+  - analyzer.cjs
+  - package.json
+  - "!node_modules/{electron,electron-builder,esbuild,mediabunny,playwright-core,@mediabunny}/**"
+extraResources:
+  - { from: ../app/www, to: www }
+  - { from: ../app/android/app/src/main/assets/models, to: models }
+electronLanguages: [ru, en-US]
+compression: normal
+win:
+  icon: icon.png
+  target: [nsis, portable]
+nsis:
+  oneClick: true
+  perMachine: false
+  artifactName: DubLab-Setup-${version}.exe
+  deleteAppDataOnUninstall: false
+portable:
+  artifactName: DubLab-Portable-${version}.exe
+fileAssociations:
+  - { ext: dubpack, name: Файл друга DubLab }
+  - { ext: dublab, name: Копия проекта DubLab }

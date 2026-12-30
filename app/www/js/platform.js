@@ -1,15 +1,17 @@
 // Единая точка доступа к файлам, FFmpeg и разбору речи.
-// В APK работает через плагин Dub (DubPlugin.java), в обычном браузере —
-// через IndexedDB: там удобно править интерфейс, но распознавания и экспорта нет.
-const Dub = window.__fakeDub ||
+// APK: плагин Dub (DubPlugin.java). Windows: те же вызовы в desktop/main.cjs.
+// Обычный браузер: файлы в IndexedDB, экспорт через web.js, распознавания речи нет.
+const host = window.dubHost; // мост Electron
+const Dub = window.__fakeDub || (host && new Proxy({ addListener: (n, f) => host.on(n, f) }, { get: (t, k) => t[k] || (a => host.call(k, a || {}).then(r => { if (r.error) throw Object.assign(new Error(r.error), { code: r.code }); return r.ok; })) })) ||
   (window.Capacitor?.isNativePlatform?.() ? window.capacitorExports.registerPlugin('Dub') : null);
+export const isDesktop = !!host, isWeb = !Dub;
 
 export const isNative = !!Dub;
 let root = '';
 const listeners = new Map();
 
 export async function init() {
-  if (!isNative) return;
+  if (!isNative) { navigator.storage?.persist?.().catch(() => {}); return; }
   root = (await Dub.info()).root;
   Dub.addListener('progress', e => listeners.get(e.id)?.(e.p));
   Dub.addListener('analysis', e => onAnalysis?.(e));
@@ -42,6 +44,7 @@ const blobUrls = new Map();
 export const abs = p => `${root}/${p}`;
 
 export async function url(p, bust) {
+  if (host) return host.files + encodeURI(p) + (bust ? `?v=${bust}` : '');
   if (isNative) return window.Capacitor.convertFileSrc(abs(p)) + (bust ? `?v=${bust}` : '');
   if (!blobUrls.has(p)) {
     const b = await idb('readonly', s => s.get(p));
@@ -66,15 +69,30 @@ export async function write(path, data) {
   // Большие файлы идут кусками по 3 МБ, чтобы не забить мост WebView.
   const step = 3 * 1024 * 1024;
   if (u8.length <= step) return Dub.writeFile({ path, data: toB64(u8) });
+  // Старый файл заменяется одним действием, когда новый записан целиком.
+  const tmp = path + '.new';
   for (let o = 0; o < u8.length; o += step)
-    await Dub.writeFile({ path, data: toB64(u8.subarray(o, o + step)), append: o > 0 });
+    await Dub.writeFile({ path: tmp, data: toB64(u8.subarray(o, o + step)), append: o > 0 });
+  await Dub.move({ from: tmp, to: path });
+}
+/** Браузер: положить готовый Blob, не читая его в память */
+export async function putBlob(path, blob) {
+  if (blobUrls.has(path)) { URL.revokeObjectURL(blobUrls.get(path)); blobUrls.delete(path); }
+  await idb('readwrite', s => s.put(blob, path));
+}
+export const blobOf = path => idb('readonly', s => s.get(path));
+/** Все файлы папки с размерами: [{ path, size }] */
+export async function list(prefix) {
+  if (isNative) return (await Dub.list({ path: prefix })).files;
+  const keys = await idb('readonly', s => s.getAllKeys(IDBKeyRange.bound(prefix, prefix + '\uffff')));
+  return Promise.all(keys.map(async path => ({ path, size: await size(path) })));
 }
 
 /** Дописать кусок в конец файла; first — начать файл заново */
 export async function append(path, u8, first = false) {
   if (isNative) return Dub.writeFile({ path, data: toB64(u8), append: !first });
   const old = first ? null : await idb('readonly', s => s.get(path));
-  return write(path, new Uint8Array(await new Blob(old ? [old, u8] : [u8]).arrayBuffer()));
+  return putBlob(path, new Blob(old ? [old, u8] : [u8]));
 }
 export async function size(path) {
   if (isNative) return (await Dub.exists({ path })).size ?? 0;
@@ -135,15 +153,31 @@ export function ffmpeg(args, duration, onProgress) {
   const id = 'ff' + (++ffSeq);
   return withProgress(id, onProgress, () => Dub.ffmpeg({ id, duration, args: ['-y', '-hide_banner', ...args] }));
 }
-export const move = (from, to) => Dub.move({ from, to });
+export async function move(from, to) {
+  if (isNative) return Dub.move({ from, to });
+  await putBlob(to, await blobOf(from)); await remove(from);
+}
 /** Системное окно «Поделиться»: файл или текст */
 export const share = o => Dub.share(o);
+/** Сохранить готовый файл туда, куда укажет человек. false — передумал. */
+export async function saveAs(path, name) {
+  if (isNative) return (await Dub.saveAs({ path, name })).saved;
+  const a = document.createElement('a'); a.href = URL.createObjectURL(await blobOf(path)); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); return true;
+}
+export const hasIncoming = async () => !!(await Dub?.incoming?.({ peek: true }).catch(() => null))?.name;
+export const showVideos = () => Dub.showVideos();
+export const canOpenSettings = isNative;
+export const openSettings = () => Dub.openSettings().catch(() => {});
 /** Файл .dubpack, который открыли из Telegram или проводника: переложить в dest */
 export const incoming = async dest => (await Dub?.incoming?.({ dest }))?.name || null;
-export const freeSpace = async () => (await Dub.info()).free;
+export async function freeSpace() {
+  if (isNative) return (await Dub.info()).free;
+  const e = await navigator.storage?.estimate?.(); return e?.quota ? e.quota - e.usage : null;
+}
 /** Сырой звук → файл волны; считает Android потоком, в память страницы звук не попадает */
 export const peaksOf = (raw, out, rate) => Dub.peaks({ raw, out, rate });
-export const tidy = async keep => { try { await Dub?.tidy({ keep }); } catch { /* мусор уберём в другой раз */ } };
+/** Убрать остатки. Возвращает { lost: [id] } — папки с целым проектом, которых нет в списке */
+export const tidy = async keep => { try { return await Dub?.tidy({ keep }); } catch { return null; } };
 export async function keepAwake(on) { try { await Dub?.keepAwake({ on }); } catch { /* не критично */ } }
 
 // ---------- разбор и экспорт в фоне ----------

@@ -6,40 +6,59 @@ export const dir = id => `projects/${id}`;
 
 export async function loadIndex() {
   const b = await P.read('index.json');
-  return b ? JSON.parse(new TextDecoder().decode(b)) : [];
+  try { return b ? JSON.parse(new TextDecoder().decode(b)) : []; } catch { return []; } // список повреждён: соберём по папкам
 }
 async function saveIndex(list) { await P.write('index.json', JSON.stringify(list)); }
 
-export const MAX_MINUTES = 120;
+export const MAX_MINUTES = 180;
 
 /** Номер первой реплики, которая начинается не раньше t (список отсортирован по началу) */
 export function lowerBound(segs, t) { let a = 0, b = segs.length; while (a < b) { const m = (a + b) >> 1; if (segs[m].t0 < t) a = m + 1; else b = m; } return a; }
 /** Реплики, которые звучат в момент t. Самая длинная — 30 секунд, дальше назад не смотрим. */
 export function segsAt(p, t) { const out = []; for (let i = lowerBound(p.segs, t - 30); i < p.segs.length && p.segs[i].t0 <= t; i++) if (t <= p.segs[i].t1) out.push(p.segs[i]); return out; }
 
+const text = b => JSON.parse(new TextDecoder().decode(b));
+/** Проекты, которых нет в списке, но чьи папки целы: возвращаем их. Остатки без проекта удаляем. */
+export async function healIndex() {
+  const list = await loadIndex(), lost = (await P.tidy(list.map(x => x.id)))?.lost || [];
+  for (const id of lost) try { list.push(rowOf(await loadProject(id))); } catch { /* пустая или битая папка */ }
+  if (lost.length) await saveIndex(list.sort((a, b) => b.updated - a.updated));
+  return list;
+}
+let watch = () => {};
+/** Узнавать о сохранении: 'saving' | 'saved' | 'error' */
+export const onSave = f => { watch = f; };
 let chain = Promise.resolve();
 export function saveProject(p) {
   p.updated = Date.now();
   const json = JSON.stringify(p);
-  const row = {
-    id: p.id, name: p.name, duration: p.duration, updated: p.updated, lines: p.segs.length,
-    dubbed: p.segs.filter(s => s.dub && s.take).length, names: p.characters.map(c => [c.name, c.color]).slice(0, 6), run: p.an?.status === 'run',
-    room: p.room && { id: p.room.id, code: p.room.code, role: p.room.role, friend: p.room.friend },
-  };
-  return chain = chain.catch(() => {}).then(async () => {
+  const row = rowOf(p); watch(p.id, 'saving');
+  const job = chain = chain.catch(() => {}).then(async () => {
     await P.write(`${dir(p.id)}/project.json`, json);
     const list = (await loadIndex()).filter(x => x.id !== p.id);
     await saveIndex([row, ...list].sort((a, b) => b.updated - a.updated));
   });
+  job.then(() => { if (chain === job) watch(p.id, 'saved'); }, e => watch(p.id, 'error', e));
+  return job;
+}
+function rowOf(p) {
+  return {
+    id: p.id, name: p.name, duration: p.duration, updated: p.updated, lines: p.segs.length,
+    dubbed: p.segs.filter(s => s.dub && s.take).length, names: p.characters.map(c => [c.name, c.color]).slice(0, 6), run: p.an?.status === 'run',
+    room: p.room && { id: p.room.id, code: p.room.code, role: p.room.role, friend: p.room.friend },
+  };
 }
 export async function loadProject(id) {
-  const b = await P.read(`${dir(id)}/project.json`);
-  if (!b) throw new Error('Файл проекта не найден');
-  return JSON.parse(new TextDecoder().decode(b));
+  const main = `${dir(id)}/project.json`, spare = `${dir(id)}/project.bak.json`;
+  for (const f of [main, spare]) {
+    const b = await P.read(f); if (!b) continue;
+    try { const p = text(b); if (f === main) P.write(spare, new Uint8Array(b)).catch(() => {}); return p; } catch (e) { console.warn('Файл проекта повреждён, беру запасной', e); }
+  }
+  throw new Error('Файл проекта не найден');
 }
 export async function deleteProject(id) {
   await saveIndex((await loadIndex()).filter(x => x.id !== id));
-  await P.remove(dir(id));
+  await P.remove(`${dir(id)}/project.json`); await P.remove(`${dir(id)}/project.bak.json`); await P.remove(dir(id));
 }
 
 export function newProject(id, name, duration) {

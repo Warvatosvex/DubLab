@@ -70,7 +70,7 @@ export function coopUi(a) {
     const code = p.room.code;
     return [h('div', { class: 'lobby' }, h('p', { class: 'dim' }, 'Код комнаты'), h('p', { class: 'big', 'aria-label': code.split('').join(' ') }, code.slice(0, 3), h('span', {}), code.slice(3)),
       btn('Скопировать код', () => copy(code), 'main wide'),
-      P.isNative && btn('Отправить другу', () => P.share({ text: `Давай озвучим «${p.name}» вместе. Открой DubLab → «Озвучить с другом» → «Войти по коду»: ${code}` }), 'wide'),
+      P.isNative && !P.isDesktop && btn('Отправить другу', () => P.share({ text: `Давай озвучим «${p.name}» вместе. Открой DubLab → «Озвучить с другом» → «Войти по коду»: ${code}` }), 'wide'),
       h('p', { class: 'dim small' }, 'Друг открывает DubLab, нажимает «Озвучить с другом» и вводит код. Не закрывайте этот экран, пока друг не войдёт.')),
     ];
   }
@@ -149,7 +149,7 @@ export function coopUi(a) {
       catch (e) { throw pic && host && /FFmpeg/.test(e.message) ? new Error('Копию с картинкой сделать не вышло. Попробуйте отправить без неё.') : e; } finally { a.busyEnd(); }
       const name = path.split('/').pop();
       sheet('Файл готов', h('p', {}, `«${name}», ${mb(await P.size(path))}`), h('p', { class: 'dim small' }, host ? 'Друг откроет его в DubLab, выберет героев, озвучит и пришлёт файл с записями. Его ответ откройте здесь же: меню «⋯» → «Открыть файл друга».' : 'Друг откроет его в DubLab, и ваши записи встанут на свои места.'),
-        btn('Отправить', () => share(path, name), 'main wide'), btn('Готово', closeSheet, 'wide quiet'));
+        btn(P.isNative && !P.isDesktop ? 'Отправить' : 'Сохранить файл', () => share(path, name), 'main wide'), btn('Готово', closeSheet, 'wide quiet'));
     });
     if (!host) return n ? run() : toast('Сначала запишите хотя бы одну реплику.');
     const upd = () => sheet('Файл для друга', h('p', { class: 'dim' }, `Герои, реплики${n ? `, ваши записи (${n})` : ''} и звук сцены.`),
@@ -157,12 +157,9 @@ export function coopUi(a) {
       btn('Собрать файл', run, 'main wide'));
     upd();
   }
-  async function share(path, name) {
-    if (P.isNative) return P.share({ path, name });
-    const l = h('a', { href: await P.url(path), download: name }); l.click();
-  }
+  const share = (path, name) => P.isNative && !P.isDesktop ? P.share({ path, name }) : P.saveAs(path, name);
   async function openFile() {
-    const tmp = 'inbox.dubpack', f = await P.pick(tmp, { types: ['*/*'], accept: '.dubpack,.zip' }); if (f) await accept(tmp);
+    const tmp = 'inbox.dubpack', f = await P.pick(tmp, { types: ['*/*'], accept: '.dubpack,.dublab,.zip' }); if (f) await a.openAny(tmp);
   }
   async function accept(tmp) {
     closeSheet(); await a.goHome(); const say = a.busySheet('Открываю файл друга'); let r;
@@ -202,7 +199,7 @@ export function coopUi(a) {
     return { text: 'Собрать общий дубляж', run: a.exportSheet };
   }
   P.listenIncoming(guard(incoming));
-  async function incoming() { const n = await P.incoming('inbox.dubpack').catch(e => { toast(e.message); return null; }); if (n) { if (a.isBusy()) return toast('Сначала дождитесь конца обработки, потом откройте файл ещё раз.'); await accept('inbox.dubpack'); return true; } return false; }
+  async function incoming() { const n = await P.incoming('inbox.dubpack').catch(e => { toast(e.message); return null; }); if (n) { if (a.isBusy()) return toast('Сначала дождитесь конца обработки, потом откройте файл ещё раз.'); await a.openAny('inbox.dubpack'); return true; } return false; }
 
-  return { coop, entry, draw, state, head, main, more, incoming, openRoomView() { sel.clear(); $('#room').replaceChildren(); draw(); } };
+  return { coop, accept, openFile, entry, draw, state, head, main, more, incoming, openRoomView() { sel.clear(); $('#room').replaceChildren(); draw(); } };
 }

@@ -8,8 +8,8 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -60,15 +60,64 @@ final class FileClient extends BridgeWebViewClient {
             head.put("Content-Range", "bytes " + from + "-" + to + "/" + size);
         }
         head.put("Content-Length", String.valueOf(to - from + 1));
-        // К нужному байту WebView перематывает поток сам, через skip(). available() возвращает int:
-        // ноль значит «неизвестно», и проверка границ в 2 ГБ не срабатывает.
-        FilterInputStream in = new FilterInputStream(new FileInputStream(f)) {
-            @Override
-            public int available() {
-                return 0;
+        return new WebResourceResponse(mime(f.getName()), null, part ? 206 : 200, part ? "Partial Content" : "OK", head, new Slice(f, from, to - from + 1));
+    }
+
+    /**
+     * Часть файла. WebView сам «перематывает» отданный поток к началу диапазона через skip(),
+     * а мы уже стоим на месте, поэтому этот вызов только подтверждаем.
+     * available() возвращает int и сверяется с диапазоном: для файлов тяжелее 2 ГБ отвечаем «неизвестно».
+     */
+    private static final class Slice extends InputStream {
+        private final FileInputStream in;
+        private final long size;
+        private long ahead, left;
+
+        Slice(File f, long from, long length) throws IOException {
+            in = new FileInputStream(f);
+            size = f.length();
+            ahead = from;
+            left = length;
+            in.getChannel().position(from);
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (ahead > 0) {
+                long k = Math.min(n, ahead);
+                ahead -= k;
+                return k;
             }
-        };
-        return new WebResourceResponse(mime(f.getName()), null, part ? 206 : 200, part ? "Partial Content" : "OK", head, in);
+            long k = in.skip(Math.min(n, left));
+            left -= k;
+            return k;
+        }
+
+        @Override
+        public int available() {
+            return size > Integer.MAX_VALUE ? 0 : (int) (ahead > 0 ? size : left);
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (left <= 0) return -1;
+            int b = in.read();
+            if (b >= 0) left--;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (left <= 0) return -1;
+            int n = in.read(b, off, (int) Math.min(len, left));
+            if (n > 0) left -= n;
+            return n;
+        }
+
+        @Override
+        public void close() throws IOException {
+            in.close();
+        }
     }
 
     private static String mime(String name) {

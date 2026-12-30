@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.WindowManager;
 import androidx.activity.result.ActivityResult;
@@ -124,6 +125,30 @@ public class DubPlugin extends Plugin {
         });
     }
 
+    /** Все файлы папки с размерами, пути от корня */
+    @PluginMethod
+    public void list(PluginCall call) {
+        async(call, () -> {
+            JSArray files = new JSArray();
+            walk(resolve(call.getString("path")), call.getString("path"), files);
+            JSObject r = new JSObject();
+            r.put("files", files);
+            call.resolve(r);
+        });
+    }
+
+    private static void walk(File f, String path, JSArray out) {
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) walk(k, path + "/" + k.getName(), out);
+        } else if (f.isFile()) {
+            JSObject o = new JSObject();
+            o.put("path", path);
+            o.put("size", f.length());
+            out.put(o);
+        }
+    }
+
     /** Кусок файла: len байт начиная с from. Нужен обмену с другом, чтобы не читать файл целиком. */
     @PluginMethod
     public void readFile(PluginCall call) {
@@ -167,6 +192,47 @@ public class DubPlugin extends Plugin {
         }
     }
 
+    /** Сохранить файл туда, куда укажет человек: загрузки, карта памяти, облако */
+    @PluginMethod
+    public void saveAs(PluginCall call) {
+        try {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/octet-stream");
+            i.putExtra(Intent.EXTRA_TITLE, call.getString("name", "DubLab"));
+            startActivityForResult(call, i, "onSaveAs");
+        } catch (Exception e) {
+            call.reject("Не удалось открыть выбор папки: " + e.getMessage());
+        }
+    }
+
+    @ActivityCallback
+    private void onSaveAs(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Uri uri = result.getData() == null ? null : result.getData().getData();
+        JSObject r = new JSObject();
+        r.put("saved", uri != null);
+        if (uri == null) {
+            call.resolve(r);
+            return;
+        }
+        async(call, () -> {
+            File f = resolve(call.getString("path"));
+            try (InputStream in = new FileInputStream(f); OutputStream os = getContext().getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new IOException("Эта папка не принимает файл");
+                copy(in, os, f.length(), "save");
+            }
+            call.resolve(r);
+        });
+    }
+
+    /** Экран разрешений приложения в настройках телефона */
+    @PluginMethod
+    public void openSettings(PluginCall call) {
+        getActivity().startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", getContext().getPackageName(), null)));
+        call.resolve();
+    }
+
     private Uri opened; // файл, который открыли через DubLab из другого приложения
 
     private boolean open(Intent i) {
@@ -189,6 +255,12 @@ public class DubPlugin extends Plugin {
     @PluginMethod
     public void incoming(PluginCall call) {
         Uri uri = opened;
+        if (Boolean.TRUE.equals(call.getBoolean("peek", false))) { // только узнать, ждёт ли файл
+            JSObject r = new JSObject();
+            if (uri != null) r.put("name", "file");
+            call.resolve(r);
+            return;
+        }
         opened = null;
         if (uri == null) {
             call.resolve(new JSObject());
@@ -228,8 +300,16 @@ public class DubPlugin extends Plugin {
         async(call, () -> {
             List<String> keep = call.getArray("keep").toList();
             File[] dirs = new File(root(), "projects").listFiles();
-            if (dirs != null) for (File d : dirs) if (!keep.contains(d.getName())) Exporter.wipe(d);
-            call.resolve();
+            JSArray lost = new JSArray();
+            if (dirs != null) for (File d : dirs) {
+                if (keep.contains(d.getName())) continue;
+                // Проект цел, а в списке его нет: список повредился. Записи не удаляем, а возвращаем.
+                if (new File(d, "project.json").isFile() || new File(d, "project.bak.json").isFile()) lost.put(d.getName());
+                else Exporter.wipe(d);
+            }
+            JSObject r = new JSObject();
+            r.put("lost", lost);
+            call.resolve(r);
         });
     }
 

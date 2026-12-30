@@ -5,7 +5,10 @@ import * as M from './model.js';
 import { Engine } from './engine.js';
 import { Timeline } from './timeline.js';
 import { Recorder } from './recorder.js';
-import { Booth, saveTake } from './booth.js';
+import { Booth } from './booth.js';
+import { saveTake, silence, trimmed, lostDraft, rescue } from './takes.js';
+import { RecError } from './recorder.js';
+import { backup, sizes, readBackup, restore } from './backup.js';
 import { importVideo, peaksFrom, thumbOf } from './media.js';
 import { parseSubtitles, decodeText } from './subtitles.js';
 import { readState, readAnalysis, applyAnalysis, upgrade, VERSION } from './analysis.js';
@@ -25,7 +28,60 @@ let lastNow = null;       // реплика, которая звучит сей�
 let busy = null;          // идёт долгая работа, «Назад» её не закрывает
 const video = $('#video'), engine = new Engine(video);
 const recorder = { get r() { return this._r ??= new Recorder(engine.ctx); } };
-const save = debounce(() => p && M.saveProject(p).catch(e => toast('Проект не сохранился: ' + e.message)), 500);
+const save = debounce(() => p && M.saveProject(p).catch(() => {}), 250); // об ошибке скажет строка состояния
+
+// ---------- сохранение: что уже на диске ----------
+let saved = 'saved', savedAt = Date.now(), retry = 0;
+M.onSave((id, st, e) => {
+  if (p?.id !== id) return;
+  if (st === 'error') { console.error(e); if (saved !== 'error') toast('Проект не сохранился: ' + e.message); clearTimeout(retry); retry = setTimeout(() => p?.id === id && M.saveProject(p).catch(() => {}), 5000); }
+  if (st === 'saved') savedAt = Date.now();
+  saved = st; showSaved();
+});
+const doneOf = q => { let a = 0, b = 0; for (const s of q.segs) if (s.dub) { b++; if (s.take) a++; } return [a, b]; };
+function showSaved() {
+  if (!p) return; const [a, b] = doneOf(p), t = `Озвучено ${a} / ${b} ${plural(b, 'реплика', 'реплики', 'реплик').split(' ')[1]} • ${{ saved: 'Сохранено', saving: 'Сохраняю…', error: 'Не сохранено' }[saved]}`, el = $('#saved');
+  if (el.textContent !== t) el.textContent = t; el.classList.toggle('bad', saved === 'error');
+}
+async function saveSheet() {
+  engine.pause(); saveSession(true); await M.saveProject(p); const z = await sizes(p), gb = n => n < 1e6 ? 'меньше 1 МБ' : n < 1e9 ? Math.round(n / 1e6) + ' МБ' : (n / 1e9).toFixed(1).replace('.', ',') + ' ГБ', q = p;
+  const file = withFilm => guard(async () => {
+    const say = progressSheet('Собираю копию'); busy = 'file'; let r;
+    try { r = await backup(q, withFilm, x => say(withFilm ? 'Проект и фильм' : 'Проект', x)); } finally { busy = null; closeSheet(); }
+    sheet('Копия готова', h('p', {}, `«${r.name}», ${gb(r.size)}`), h('p', { class: 'dim small' }, 'Сохраните её вне приложения: в загрузках, на диске или в облаке. Открыть копию можно с главного экрана.'),
+      btn('Сохранить на устройство', async () => { if (await P.saveAs(r.path, r.name)) { closeSheet(); toast('Копия сохранена'); await P.remove('share').catch(() => {}); } }, 'main wide'), P.isNative && !P.isDesktop && btn('Отправить', () => P.share({ path: r.path, name: r.name }), 'wide'));
+  });
+  sheet('Проект сохранён', h('p', { class: 'dim' }, `${$('#saved').textContent.split(' • ')[0]}. Приложение само сохраняет каждое действие. Копия в файл нужна на случай, если телефон сломается или приложение удалят.`),
+    btn(`Копия без фильма · ${gb(z.light)}`, file(false), 'main wide'), btn(`Копия с фильмом · ${gb(z.full)}`, file(true), 'wide'), h('p', { class: 'dim small' }, 'Без фильма в файле реплики, герои и все записи. На другом устройстве понадобится тот же фильм.'));
+}
+
+// ---------- место, где остановились ----------
+let ses = '', sesAt = 0;
+function saveSession(now) {
+  const s = p ? { id: p.id, screen: !$('#room').hidden ? 'room' : $('#booth').hidden ? 'editor' : 'booth', t: +engine.t.toFixed(2), sel, filter, mode: engine.mode, pps: +timeline.pps.toFixed(3), y: Math.round($('#work').scrollTop), ...(!$('#booth').hidden && { seg: booth.seg?.id, kind: booth.kind }) } : {}, j = JSON.stringify(s);
+  if (j === ses || (!now && Date.now() - sesAt < (engine.playing ? 3000 : 800))) return;
+  ses = j; sesAt = Date.now(); P.write('session.json', j).catch(() => {});
+}
+async function resume(q, s) {
+  await openProject(q); if (p?.id !== s.id) return;
+  if (s.screen === 'room') { if (p.room) await openRoom(p); return; }
+  if ($('#editor').hidden) return;
+  if (p.characters.some(c => c.id === s.filter)) { filter = s.filter; render(); }
+  if (s.pps > 0) timeline.pps = s.pps; setMode(s.mode === 'dub' ? 'dub' : 'orig'); engine.seek(s.t || 0); $('#work').scrollTop = s.y || 0;
+  const at = p.segs.find(x => x.id === (s.seg || s.sel)); if (at) select(at.id);
+  if (s.screen === 'booth' && at) {
+    const l = s.kind === 'mine' && p.room ? mineLines() : s.kind === 'cast' && p.setup ? p.segs.filter(x => x.dub && p.setup.ids.includes(x.ch)) : [at], i = l.indexOf(at);
+    if (i >= 0) record(l, i, s.kind);
+  }
+}
+/** Запись, прерванная сбоем: звук остался на диске */
+async function offerDraft(q) {
+  const d = await lostDraft(q); if (!d || p !== q) return;
+  sheet('Запись прервалась', h('p', {}, `Реплика «${d.seg.text || fmt(d.seg.t0)}»: на диске осталось ${d.seconds.toFixed(1).replace('.', ',')} с. ${d.seg.take ? 'Прежняя запись цела.' : ''}`),
+    btn('Повторить запись', async () => { await d.drop(); if (p.room) { const l = mineLines(); record(l, Math.max(0, l.indexOf(d.seg)), 'mine'); } else record([d.seg], 0, 'one'); }, 'rec wide'),
+    btn('Взять то, что записалось', async () => { const t = await rescue(p, d); await putTake(d.seg, t); await d.drop(); closeSheet(); if (!$('#booth').hidden) booth.close(); render(); select(d.seg.id); await listen(d.seg, 'dub'); }, 'wide'),
+    btn('Удалить черновик', async () => { await d.drop(); closeSheet(); }, 'wide quiet'));
+}
 
 // ---------- панели и сообщения ----------
 let toastId;
@@ -73,7 +129,7 @@ window.dublabBack = () => {
 const screen = name => { for (const x of ['home', 'process', 'room', 'editor']) $('#' + x).hidden = x !== name; };
 const runText = id => { const x = live.get(id); return x == null ? 'Обработка не закончена' : x >= 1 ? 'Почти готово, откройте' : `Анализирую видео · ${Math.floor((0.08 + 0.86 * x) * 100)}%`; };
 async function goHome() {
-  engine.pause(); await save.flush(); duo.coop.detach(); p = proc = null; P.keepAwake(false); sel = filter = null;
+  engine.pause(); await booth.job?.catch(() => {}); await save.flush(); duo.coop.detach(); p = proc = null; P.keepAwake(false); sel = filter = null;
   video.removeAttribute('src'); video.load(); const home = $('#home'); screen('home');
   const list = await M.loadIndex();
   for (const x of list) if (x.run && !live.has(x.id)) { const st = await readState(x.id); if (st?.progress) live.set(x.id, st.done ? 1 : st.progress); }
@@ -89,9 +145,11 @@ async function goHome() {
   }));
   home.replaceChildren(
     h('header', {}, h('h1', {}, 'DubLab'), h('button', { class: 'ico', 'aria-label': 'Настройки', onclick: settingsSheet }, svg('M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5'))),
-    h('button', { class: 'new', onclick: guard(createProject) }, svg('M12 5v14M5 12h14'), h('div', {}, h('b', {}, 'Открыть видео'), h('span', {}, 'Серия или фильм до 2 часов: MP4, MOV, MKV'))),
+    h('button', { class: 'new', onclick: guard(createProject) }, svg('M12 5v14M5 12h14'), h('div', {}, h('b', {}, 'Открыть видео'), h('span', {}, 'Серия или фильм до 3 часов: MP4, MOV, MKV'))),
     h('button', { class: 'new second', onclick: () => duo.entry() }, svg('M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20c.4-3.6 3-5.5 6.5-5.5s6.1 1.9 6.5 5.5M16 4.3a3.5 3.5 0 0 1 0 6.5M18 14.9c2 .7 3.2 2.4 3.5 5.1'), h('div', {}, h('b', {}, 'Озвучить с другом'), h('span', {}, 'По коду комнаты или файлом'))),
-    ...(rows.length ? rows : [h('p', { class: 'empty' }, 'Здесь появятся ваши серии и фильмы. Из проекта можно выйти в любой момент: записи и правки сохраняются сами.')]));
+    ...(rows.length ? rows : [h('p', { class: 'empty' }, 'Здесь появятся ваши серии и фильмы. Из проекта можно выйти в любой момент: записи и правки сохраняются сами.')]),
+    h('button', { class: 'btn wide quiet', onclick: guard(() => duo.openFile()) }, 'Открыть копию проекта из файла'));
+  saveSession(true);
 }
 function svg(d) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), q = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -180,7 +238,8 @@ async function finishProcess(mine, st) {
   const q = mine.q, d = M.dir(q.id); mine.target = Math.max(mine.target, 0.94);
   // Волны дорожек разбор пишет сам; у проектов прежней версии их ещё нет.
   for (const k of ['bg', 'vocals']) { if (!(await P.exists(`${d}/peaks-${k}.bin`))) await peaksFrom(`${d}/${k}.m4a`, `${d}/peaks-${k}.bin`, q.duration); mine.target = Math.max(mine.target, k === 'bg' ? 0.95 : 0.96); }
-  await applyAnalysis(q, st); mine.target = Math.max(mine.target, 0.99);
+  if (q.an.keep) { q.an.keep = false; q.an.n = st.lines.length; } else await applyAnalysis(q, st); // keep: реплики уже есть, нужен был только звук
+  mine.target = Math.max(mine.target, 0.99);
   q.an.status = 'done'; q.stems = true;
   await M.saveProject(q); live.delete(q.id);
   await finale(mine, q.segs.length ? '' : 'Речи в видео не нашлось. Реплики можно добавить вручную.');
@@ -197,7 +256,7 @@ async function processFailed(mine, error) {
   if (st?.lines?.length) { await applyAnalysis(q, st); q.an.status = 'error'; await M.saveProject(q); return finale(mine, `Видео обработано не до конца: ${error}. Повторить можно, нажав на название.`); }
   return byPauses(q, `Распознать речь не вышло: ${error}. Реплики нарезаны по паузам, текст можно вписать.`);
 }
-async function byPauses(q, note = 'Реплики нарезаны по паузам: распознавание работает только в приложении.') {
+async function byPauses(q, note = 'Реплики нарезаны по паузам. Текст и имена сами распознают версии для Windows и Android; готовый проект оттуда можно открыть здесь копией.') {
   const b = await P.read(`${M.dir(q.id)}/peaks-mix.bin`);
   M.setLines(q, b ? splitByPauses(new Uint8Array(b)) : []); q.an.status = 'error'; await M.saveProject(q);
   if (proc?.q === q) await finale(proc, note);
@@ -208,8 +267,39 @@ $('#pcancel').onclick = () => confirmSheet('Отменить обработку?
 });
 
 // ---------- редактор ----------
+/** Файл из другого места: копия проекта или пакет друга */
+async function openAny(tmp) {
+  const drop = () => P.remove(tmp).catch(() => {}); let b;
+  try { b = await readBackup(tmp); } catch (e) { await drop(); throw e; }
+  if (!b) return duo.accept(tmp);
+  await goHome();
+  const go = replace => async () => {
+    const say = progressSheet('Открываю копию'); busy = 'file'; let q;
+    try { q = await restore(tmp, b, replace, x => say(b.head.project.name, x)); } finally { busy = null; closeSheet(); }
+    await drop(); await openProject(q.id); toast('Копия открыта');
+  };
+  if (!b.here) return go(false)();
+  const [n, all] = doneOf(b.head.project);
+  sheet('Такой проект уже есть', h('p', { class: 'dim' }, `В копии от ${new Date(b.head.saved).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })} озвучено ${n} из ${all}.`),
+    btn('Открыть рядом, как новый', go(false), 'main wide'), btn('Заменить проект копией', go(true), 'wide'), btn('Отмена', () => { closeSheet(); return drop(); }, 'wide quiet'));
+}
+/** Проект из копии без фильма: просим тот же файл */
+function filmSheet(q) {
+  sheet('Нужен фильм', h('p', { class: 'dim' }, `В копии «${q.name}» есть реплики и все записи, но нет самого фильма. Выберите тот же файл: он длится ${fmt(q.duration)}.`),
+    btn('Выбрать фильм', async () => {
+      const src = `${M.dir(q.id)}/source`; let say; const show = (t, x) => { say ??= (busy = 'file', progressSheet('Открываю фильм')); say(t, x); };
+      const f = await P.pick(src, { types: ['video/*', 'application/x-matroska', 'application/octet-stream'], accept: 'video/*,.mkv', onProgress: x => show('Копирую', x) }); if (!f) return;
+      try {
+        show('Проверяю', 0); const len = P.isNative ? +(await P.probe(src)).format.duration : q.duration;
+        if (Math.abs(len - q.duration) > 1.5) { await P.remove(src); throw new Error('Это другой файл: длительность не совпадает, реплики окажутся не на своих местах.'); }
+        const r = await importVideo(q.id, src, show); q.video = r.video; q.hasAudio = r.hasAudio;
+      } finally { busy = null; closeSheet(); }
+      if (P.isNative && q.hasAudio) { for (const x of ['analysis.json', 'lines.jsonl']) await P.remove(`${M.dir(q.id)}/${x}`).catch(() => {}); q.an = { ...q.an, status: 'run', keep: true }; }
+      await M.saveProject(q); await openProject(q.id);
+    }, 'main wide'), btn('Позже', closeSheet, 'wide quiet'));
+}
 async function openProject(id) {
-  const q = await M.loadProject(id);
+  const q = await M.loadProject(id); if (!q.video && !q.room) return goHome().then(() => filmSheet(q));
   if (q.hasAudio && ((!q.an && !q.segs.length) || ['run', 'stopped'].includes(q.an?.status))) { q.an ??= { n: 0, want: 'auto' }; return runProcess(q); }
   if (await upgrade(q)) await M.saveProject(q);
   if (q.room && (!q.video || !q.room.draft.started)) return openRoom(q);
@@ -233,8 +323,8 @@ async function openEditor(q) {
   if (p && p !== q) await save.flush();
   duo.coop.attach(q); stale = null;
   proc = null; p = q; filter = sel = null; engine.mode = 'orig'; P.keepAwake(false);
-  $('#title').textContent = p.name; showExport();
-  await loadPeaks(); screen('editor'); $('#m-dub').textContent = p.room ? 'Дубляж' : 'Мой дубляж'; $('#work').scrollTop = 0; await reload(); if (p.room) $('#work').scrollTop = $('#chips').offsetTop; setMode('orig'); engine.seek(0);
+  $('#title').textContent = p.name; showExport(); saved = 'saved'; showSaved();
+  await loadPeaks(); screen('editor'); $('#m-dub').textContent = p.room ? 'Дубляж' : 'Мой дубляж'; $('#work').scrollTop = 0; await reload(); if (p.room) $('#work').scrollTop = $('#chips').offsetTop; setMode('orig'); engine.seek(0); offerDraft(q).catch(fail);
 }
 async function loadPeaks() {
   peaks = {};
@@ -249,7 +339,7 @@ async function reload() {
   render();
 }
 /** После правки данных */
-function touched() { if (engine.p === p) { engine.refresh(); timeline.changed(); } save(); duo.coop.changed(); }
+function touched() { saved = 'saving'; showSaved(); if (engine.p === p) { engine.refresh(); timeline.changed(); } save(); duo.coop.changed(); }
 function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderLanes(); lastNow = null; }
 function renderLanes() {
   const on = p.stems && p.mix.bgOn !== false, b = $('#bgsw');
@@ -311,7 +401,7 @@ function duoLine(s, c) {
       h('span', { class: 'meta' }, h('b', { class: 'who' }, c.name), h('span', {}, fmt(s.t0)), h('span', { class: 'st' }, st.t)),
       h('span', { class: 'tx' + (s.text ? '' : ' none') }, s.text || 'Без текста')),
     st.play ? h('button', { class: 'act', 'aria-label': 'Послушать запись', onclick: guard(() => { select(s.id); return engine.playing ? engine.pause() : listen(s, 'dub'); }) }, svg(ICON.play))
-      : h('button', { class: 'act rec', disabled: !can, 'aria-label': can ? 'Записать эту реплику' : 'Записывает не вы', onclick: () => { const q = mineLines(); record(q, q.indexOf(s)); } }, h('i')));
+      : h('button', { class: 'act rec', disabled: !can, 'aria-label': can ? 'Записать эту реплику' : 'Записывает не вы', onclick: () => { const q = mineLines(); record(q, q.indexOf(s), 'mine'); } }, h('i')));
 }
 const mineLines = () => p.segs.filter(s => owner(p, s) === me(p));
 const refreshLine = s => list.refresh(s);
@@ -346,14 +436,16 @@ function leaveBooth(s) {
   if (s && p.segs.includes(s)) { engine.seek(s.t0); select(s.id); list.show(s.id); }
 }
 async function putTake(s, take) {
-  const old = s.take; if (old) take.gain = old.gain;
+  const q = p, old = s.take, dub = s.dub; if (old) take.gain = old.gain;
   if (p.room) take.by = me(p);
-  s.take = take; s.dub = true; timeline.takePeaks.delete(s.id); touched();
-  await save.flush();
+  s.take = take; s.dub = true;
+  // Старый дубль удаляем только после того, как проект с новым дублем лёг на диск.
+  try { await M.saveProject(q); } catch (e) { s.take = old; s.dub = dub; await P.remove(take.path).catch(() => {}); throw new RecError('disk', `Проект не сохранился: ${e.message}`); }
+  timeline.takePeaks.delete(s.id); if (p === q) touched();
   if (old) { engine.forget(old.path); dropFile(old.path); }
 }
-function record(list, i = 0) {
-  if (!list.length) return;
+function record(list, i = 0, kind = 'one') {
+  if (!list.length) return; booth.kind = kind;
   booth.r = recorder.r; closeSheet(); $('#editor').classList.add('dubbing'); booth.open(list, i);
 }
 
@@ -386,7 +478,7 @@ function startSheet() {
       cs.some(c => c.name === M.NONAME) && btn('Назвать тех, кто без имени', namelessSheet, 'wide small'),
       h('button', { class: 'switch', role: 'switch', disabled: !p.stems, 'aria-checked': String(p.stems && p.mix.bgOn !== false), onclick: () => { toggleBg(); draw(); } },
         h('span', { class: 'nm' }, h('b', {}, 'Звуки и музыка оригинала'), h('span', { class: 'dim small' }, p.stems ? 'Шаги, взрывы, полёты, музыка' : 'Фон в этом видео не отделён от речи')), h('i')),
-      btn(left ? `${left < queue.length ? 'Продолжить' : 'Начать'} · ${plural(left, 'реплика', 'реплики', 'реплик')}` : 'Пройти ещё раз', () => { save(); record(queue, Math.max(0, queue.findIndex(s => !s.take))); }, 'main wide'));
+      btn(left ? `${left < queue.length ? 'Продолжить' : 'Начать'} · ${plural(left, 'реплика', 'реплики', 'реплик')}` : 'Пройти ещё раз', () => { save(); record(queue, Math.max(0, queue.findIndex(s => !s.take)), 'cast'); }, 'main wide'));
     if (y) $('#sheet > div').scrollTop = y;
   };
   draw();
@@ -428,7 +520,8 @@ function lineSheet(s) {
       h('div', { class: 'rowline', style: `--c:${c.color}` }, h('b', { style: `color:${c.color}` }, c.name), h('span', { class: 'dim small num' }, `${fmt(s.t0, true)} · ${st.t}`)),
       h('p', { class: 'full' }, s.text || 'Без текста'),
       h('div', { class: 'two' }, btn('Оригинал', () => listen(s, 'orig')), Object.assign(btn(takeBy(s) === me(p) ? 'Моя запись' : 'Запись друга', () => listen(s, 'dub')), { disabled: !s.take })),
-      mine && btn(ready(p, s) ? 'Записать заново' : 'Записать', () => { const q = mineLines(); record(q, q.indexOf(s)); }, 'rec wide'),
+      mine && btn(ready(p, s) ? 'Записать заново' : 'Записать', () => { const q = mineLines(); record(q, q.indexOf(s), 'mine'); }, 'rec wide'),
+      mine && trimBtn(s),
       mine && s.take && btn('Точная настройка', () => tuneSheet(s), 'wide quiet'),
       host && btn('Исправить текст или героя', () => editLine(s), 'wide quiet'));
   }
@@ -443,8 +536,10 @@ function editLine(s) {
     } })),
     h('div', { class: 'two' }, btn('Оригинал', () => listen(s, 'orig')), Object.assign(btn('Моя запись', () => listen(s, 'dub')), { disabled: !s.take })),
     mine && btn(s.take ? 'Записать заново' : 'Записать', () => { s.dub = true; record([s]); }, 'rec wide'),
+    mine && trimBtn(s),
     btn('Точная настройка', () => tuneSheet(s), 'wide quiet'));
 }
+const trimBtn = s => { const q = s.take && /\.wav$/.test(s.take.path) && silence(s.take); return q && btn(`Обрезать тишину · ${q.cut.toFixed(1).replace('.', ',')} с`, async () => { const t = await trimmed(p, s.take); if (t) await putTake(s, t); closeSheet(); refreshLine(s); return listen(s, 'dub'); }, 'wide'); };
 function tuneSheet(s) {
   const guest = p.room?.role === 'guest', own = !p.room || !s.take || takeBy(s) === me(p);
   const edit = f => { f(); touched(); };
@@ -652,7 +747,7 @@ async function dropFile(path) {
   else await P.remove(path).catch(() => {});
 }
 async function runExport() {
-  if (!P.isNative) return toast('Экспорт работает в приложении на телефоне. В браузере нет FFmpeg.');
+  if (P.isWeb) return webExport();
   const d = M.dir(p.id), mix = `${d}/mix`, name = `${p.name.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80)} (${p.room ? 'общий' : 'мой'} дубляж).mp4`;
   const { steps, list } = buildMixdown(p, { video: P.abs(p.video), bg: P.abs(`${d}/bg.m4a`), vocals: P.abs(`${d}/vocals.m4a`), tmp: f => P.abs(`${mix}/${f}`), out: '@OUT@', clip: P.abs }, p.hasAudio);
   await P.remove(mix).catch(() => {}); await P.write(`${mix}/list.txt`, list);
@@ -660,6 +755,14 @@ async function runExport() {
   try { await P.exportStart({ id: p.id, title: p.name, steps, tmp: mix, video: p.video, name, duration: p.duration }); }
   catch (e) { exports.delete(p.id); closeSheet(); showExport(); throw e; }
   exportProgress();
+}
+/** Браузер: картинка копируется как есть, звук сводится на странице. Вкладку закрывать нельзя. */
+async function webExport() {
+  const q = p, name = `${q.name.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80)} (${q.room ? 'общий' : 'мой'} дубляж).mp4`, W = await import('./web.js'), out = await W.target(name); if (!out) return;
+  const stop = new AbortController(); exports.set(q.id, { p: 0, name, web: true }); showExport(); closeSheet();
+  const say = progressSheet('Собираю видео', () => { stop.abort(); closeSheet(); }); $('#sheet > div').append(h('p', { class: 'dim small' }, 'Не закрывайте вкладку, пока видео собирается.')); busy = 'export';
+  try { await W.exportMp4(q, out, x => { exports.get(q.id).p = x; say(fmt(q.duration), x); showExport(); }, stop.signal); busy = null; sheet('Видео готово', h('p', {}, `Файл «${out.name || name}» сохранён.`), btn('Хорошо', closeSheet, 'main wide')); }
+  catch (e) { closeSheet(); if (stop.signal.aborted) toast('Экспорт отменён'); else throw e; } finally { busy = null; exports.delete(q.id); showExport(); }
 }
 let exportSay = null;
 function exportProgress() {
@@ -679,8 +782,8 @@ P.listenExport(e => {
   exports.delete(e.id); if (!exports.size) for (const f of trash.splice(0)) P.remove(f).catch(() => {});
   showExport(); if (open) closeSheet();
   if (e.status === 'done') {
-    if ($('#sheet').hidden && $('#booth').hidden) sheet('Видео в галерее', h('p', {}, `Папка Movies/DubLab${x.name ? `, файл «${x.name}»` : ''}.`), btn('Хорошо', closeSheet, 'main wide'));
-    else toast('Видео в галерее, папка Movies/DubLab.');
+    if ($('#sheet').hidden && $('#booth').hidden) sheet(P.isDesktop ? 'Видео готово' : 'Видео в галерее', h('p', {}, `Папка ${P.isDesktop ? '«Видео» → DubLab' : 'Movies/DubLab'}${x.name ? `, файл «${x.name}»` : ''}.`), P.isDesktop && btn('Открыть папку', P.showVideos, 'wide'), btn('Хорошо', closeSheet, 'main wide'));
+    else toast(P.isDesktop ? 'Видео готово: папка «Видео» → DubLab.' : 'Видео в галерее, папка Movies/DubLab.');
   } else if (e.status === 'error') fail(new Error(`Экспорт не удался. ${e.error}`)); else toast('Экспорт отменён');
   if (!p && !proc) guard(goHome)();
 });
@@ -705,19 +808,35 @@ const toggle = guard(() => { if (swallow) { swallow = false; return; } if (aimin
 $('#play').onclick = $('#playbig').onclick = toggle;
 $('#m-orig').onclick = () => setMode('orig');
 $('#m-dub').onclick = () => { setMode('dub'); if (!p.segs.some(M.isDubbed) && !p.sfx.length) toast('Записей пока нет: звучит оригинал.'); };
+$('#savebtn').onclick = guard(saveSheet);
 $('#start').onclick = guard(() => p.room ? duo.main(p).run() : startSheet());
 $('#duo').onclick = () => duo.entry(p);
 $('#bgsw').onclick = () => { toggleBg(); if (engine.mode === 'orig') toast(p.mix.bgOn ? 'Музыка и звуки включены в вашем дубляже.' : 'Музыка и звуки выключены в вашем дубляже.'); };
 $('#back').onclick = () => window.dublabBack();
 $('#mixer').onclick = mixerSheet; $('#export').onclick = guard(exportSheet);
 $('#title').onclick = projectSheet;
-document.addEventListener('visibilitychange', () => { if (document.hidden && p) { if (!$('#booth').hidden) booth.close(); engine.pause(); save.flush(); } });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden || !p) return;
+  if (!$('#booth').hidden) { booth.interrupt('Запись остановилась: приложение свернули или пришёл звонок.'); booth.r?.close(); }
+  engine.pause(); save.flush(); saveSession(true);
+});
+addEventListener('pagehide', () => { save.flush(); saveSession(true); });
+if (matchMedia('(hover: hover)').matches) document.addEventListener('keydown', e => { // клавиатура ПК
+  if (!p || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || !$('#sheet').hidden || $('#editor').hidden) { if (e.key === 'Escape') window.dublabBack(); return; }
+  const at = !$('#booth').hidden, tap = q => { const b = $(q); if (b && !b.disabled) b.click(); };
+  if (e.key === ' ') { e.preventDefault(); if (e.repeat) return; at ? tap('.ctl .main') : toggle(); }
+  else if (e.key === 'Escape') window.dublabBack();
+  else if (at && e.key === 'ArrowRight') tap('.ctl button:last-child'); else if (at && e.key === 'ArrowLeft') tap('.ctl button:first-child');
+  else if (!at && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) engine.seek(engine.t + (e.key === 'ArrowRight' ? 5 : -5));
+  else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') { e.preventDefault(); guard(saveSheet)(); }
+});
 
 const ICON = { play: 'M8 5.5v13l11-6.5z', pause: 'M8 6v12M16 6v12' }; let lastPlay = null;
 let before = 0;
 function loop(now) {
   const dt = Math.min(0.1, (now - before) / 1000); before = now; if (proc) drawProcess(dt);
   const at = onAir(); if (at !== wasAir) { wasAir = at; if (p?.room) duo.coop.say(); }
+  if (p && !proc) saveSession();
   if (p && !$('#editor').hidden) {
     if (stale && !engine.playing && $('#booth').hidden) freshScene().catch(fail);
     engine.tick(now); booth.tick(); if ($('#booth').hidden) timeline.frame(now);
@@ -740,8 +859,9 @@ const duo = coopUi({
   sheet, closeSheet, btn, toast, svg, guard, settings, saveSettings, confirm: confirmSheet, exportSheet, openEditor, openRoom, goHome, importVideo,
   flush: () => save.flush(), isBusy: () => !!(busy || proc),
   busySheet(title) { const say = progressSheet(title); busy = 'file'; return say; }, busyEnd() { busy = null; closeSheet(); },
-  record: q => { const i = q.findIndex(s => !ready(p, s)); record(q, Math.max(0, i)); },
+  record: q => { const i = q.findIndex(s => !ready(p, s)); record(q, Math.max(0, i), 'mine'); },
   async load(id) { const q = await M.loadProject(id); await upgrade(q); await openEditor(q); return q; },
+  openAny,
   render: () => { if (p && !$('#editor').hidden) { prune(); if ($('#booth').hidden) render(); else renderHead(); } }, head: () => { if (p?.room && !$('#editor').hidden) renderHead(); },
   line: s => { if (!$('#editor').hidden && $('#booth').hidden) refreshLine(s); },
   hooks: {
@@ -753,9 +873,12 @@ const duo = coopUi({
 guard(async () => {
   await P.init();
   const b = await P.read('settings.json'); if (b) Object.assign(settings, JSON.parse(new TextDecoder().decode(b)));
-  const all = await M.loadIndex(); await P.tidy(all.map(x => x.id));
+  const all = await M.healIndex();
   if (P.isNative) for (const x of all) { const n = await P.exportPercent(x.id); if (n >= 0) exports.set(x.id, { p: n / 100, name: '' }); }
-  await goHome(); requestAnimationFrame(loop);
+  const at = await P.read('session.json').then(x => x && JSON.parse(new TextDecoder().decode(x))).catch(() => null), back = at?.id && all.find(x => x.id === at.id && !x.run);
+  // Возвращаемся ровно туда, где остановились; если не вышло — к списку.
+  let here = false; if (back && !(P.isNative && await P.hasIncoming())) here = await resume(at.id, at).then(() => !!p, e => { console.error(e); return false; });
+  if (!here) await goHome(); requestAnimationFrame(loop); if (here) return;
   if (P.isNative && await duo.incoming()) return;
   // Обработку прервали: продолжаем с того же места, не дожидаясь нажатия.
   const last = all.find(x => x.run); if (last && P.isNative) await openProject(last.id);

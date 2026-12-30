@@ -39,6 +39,48 @@ jobs:
           path: app/android/app/build/outputs/apk/debug/app-debug.apk
           compression-level: 0
 
+  # Одна страница DubLab.html: открывается двойным щелчком в Chrome или Edge
+  html:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - working-directory: desktop
+        run: npm ci && npm run html
+      - uses: actions/upload-artifact@v4
+        with: { name: DubLab-html, path: desktop/dist/DubLab.html }
+
+  # DubLab.exe: сборка и проверка на настоящей Windows
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.MODELS }}
+          key: models-${{ hashFiles('app/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - shell: bash
+        run: app/fetch-models.sh
+      - working-directory: desktop
+        shell: bash
+        run: |
+          npm ci
+          npm run exe
+          ls -l dist/*.exe | sed 's/^/::notice::/'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DubLab-windows
+          path: desktop/dist/DubLab-*.exe
+          compression-level: 0
+      - name: Test
+        working-directory: desktop
+        shell: bash
+        run: node test.mjs "$PWD/dist/win-unpacked/DubLab.exe"
+
   # Настоящий Android: импорт, разбор, запись, экспорт в галерею
   device:
     needs: build

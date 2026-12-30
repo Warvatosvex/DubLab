@@ -29,7 +29,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-/** Проверка на эмуляторе: 72-секундная сцена с тремя голосами и музыкой, сеть не нужна. */
+/** Проверка на эмуляторе: 72-секундная сцена с тремя голосами и музыкой. Сеть нужна только проверке комнаты. */
 @RunWith(AndroidJUnit4.class)
 public class DeviceTest {
     @Rule
@@ -129,6 +129,7 @@ public class DeviceTest {
             until(a, "главный экран", "document.querySelector('.new') && window.dublabImport", 60);
             js(a, "window.__r = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { const d = r.body.getReader(), x = await d.read(); d.cancel(); window.__r = r.status + ' ' + new TextDecoder().decode(x.value.slice(0, 8)) + ' ' + r.headers.get('content-range'); }).catch(e => { window.__r = String(e); })");
             until(a, "ответ", "window.__r", 60);
+            say("ranges: " + probe(a, f, 100) + " | " + probe(a, f, 1_500_000_000L) + " | " + probe(a, f, 2_200_000_000L) + " | small " + probe(a, sample("small.mp4"), 1000));
             String r = js(a, "window.__r");
             say("huge: " + r);
             assertTrue(r, r.contains("206 КОЗА") && r.contains("/3000000000"));
@@ -137,42 +138,51 @@ public class DeviceTest {
         }
     }
 
-    /** Двухчасовой фильм: открыть, прокрутить, собрать свёрнутым приложением. */
+    private String probe(ActivityScenario<MainActivity> a, File f, long at) throws Exception {
+        js(a, "window.__p = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { window.__p = r.status + ' ' + (await r.arrayBuffer()).byteLength; }).catch(e => { window.__p = String(e); })");
+        until(a, "проба", "window.__p", 30);
+        return at + " -> " + js(a, "window.__p");
+    }
+
+    /** Трёхчасовой фильм: открыть, прокрутить, собрать свёрнутым приложением. */
     @Test
-    public void twoHours() throws Exception {
+    public void threeHours() throws Exception {
         File one = sample("projects/long/one.mp4"), dir = one.getParentFile();
-        String d = "7200";
-        ff("-stream_loop", "105", "-i", one.getPath(), "-c", "copy", "-t", d, "-movflags", "+faststart", new File(dir, "video.mp4").getPath());
+        String d = "10800";
+        ff("-stream_loop", "155", "-i", one.getPath(), "-c", "copy", "-t", d, "-movflags", "+faststart", new File(dir, "video.mp4").getPath());
         ff("-i", new File(dir, "video.mp4").getPath(), "-vn", "-c", "copy", new File(dir, "bg.m4a").getPath());
         Files.copy(new File(dir, "bg.m4a").toPath(), new File(dir, "vocals.m4a").toPath());
         ff("-f", "lavfi", "-i", "sine=1500:r=48000:d=2", new File(dir, "take.wav").getPath());
         one.delete();
-        byte[] pk = new byte[720000];
+        byte[] pk = new byte[1080000];
         for (int i = 0; i < pk.length; i++) pk[i] = (byte) (Math.abs(Math.sin(i / 40.0)) * 200);
         for (String n : new String[] {"mix", "bg", "vocals"}) Files.write(new File(dir, "peaks-" + n + ".bin").toPath(), pk);
         JSONArray segs = new JSONArray();
-        for (int i = 0; i < 2500; i++) {
+        for (int i = 0; i < 3750; i++) {
             JSONObject s = new JSONObject().put("id", "s" + i).put("t0", 2 + i * 2.87).put("t1", 4 + i * 2.87).put("text", "Реплика фильма, которую надо озвучить").put("ch", "c" + i % 9).put("dub", true);
             s.put("take", i % 4 == 0 ? new JSONObject().put("path", "projects/long/take.wav").put("offset", 0).put("dur", 2).put("gain", 1).put("peaks", "QEBAQEBA") : JSONObject.NULL);
             segs.put(s);
         }
         JSONArray cs = new JSONArray();
         for (int i = 0; i < 9; i++) cs.put(new JSONObject().put("id", "c" + i).put("name", "Герой" + (char) ('А' + i)).put("color", "#4fb8ff"));
-        JSONObject p = new JSONObject().put("v", 1).put("ver", 4).put("id", "long").put("name", "Длинный фильм").put("duration", 7200).put("hasAudio", true).put("stems", true)
+        JSONObject p = new JSONObject().put("v", 1).put("ver", 4).put("id", "long").put("name", "Длинный фильм").put("duration", 10800).put("hasAudio", true).put("stems", true)
             .put("video", "projects/long/video.mp4").put("characters", cs).put("segs", segs).put("sfx", new JSONArray())
             .put("an", new JSONObject().put("status", "done").put("ver", 4)).put("mix", new JSONObject().put("bg", 1).put("bgOn", true).put("voice", 1).put("duck", 0.15));
         Files.write(new File(dir, "project.json").toPath(), p.toString().getBytes(StandardCharsets.UTF_8));
         File index = new File(ctx.getFilesDir(), "index.json");
-        Files.write(index.toPath(), new JSONArray().put(new JSONObject().put("id", "long").put("name", "Длинный фильм").put("duration", 7200).put("updated", 1).put("lines", 2500).put("dubbed", 625).put("names", new JSONArray())).toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(index.toPath(), new JSONArray().put(new JSONObject().put("id", "long").put("name", "Длинный фильм").put("duration", 10800).put("updated", 1).put("lines", 3750).put("dubbed", 938).put("names", new JSONArray())).toString().getBytes(StandardCharsets.UTF_8));
         try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
             until(a, "проект в списке", "document.querySelector('.proj')", 60);
             long t = System.nanoTime();
             js(a, "document.querySelector('.proj button').click()");
             until(a, "редактор", "!document.querySelector('#editor').hidden && document.querySelector('.ln')", 60);
-            say("2h editor in " + (System.nanoTime() - t) / 1000000 + " ms, rows " + js(a, "document.querySelectorAll('.ln').length"));
+            say("3h editor in " + (System.nanoTime() - t) / 1000000 + " ms, rows " + js(a, "document.querySelectorAll('.ln').length"));
+            js(a, "const v = document.querySelector('#video'); v.currentTime = 10500; window.__v = null; v.addEventListener('seeked', () => { window.__v = v.currentTime + ' ready ' + v.readyState; }, { once: true })");
+            until(a, "перемотка в конец фильма", "window.__v", 60);
+            say("3h seek: " + js(a, "window.__v"));
             js(a, "window.__f = null; (async () => { const w = document.querySelector('#work'), f = []; let last = performance.now(); for (let i = 0; i < 120; i++) { w.scrollTop = w.scrollHeight * i / 120; await new Promise(requestAnimationFrame); const n = performance.now(); f.push(n - last); last = n; } f.sort((a, b) => a - b); window.__f = 'p50 ' + f[60].toFixed(0) + ' p95 ' + f[114].toFixed(0) + ' ms, rows ' + document.querySelectorAll('.ln').length; })()");
             until(a, "прокрутка", "window.__f", 60);
-            say("2h scroll: " + js(a, "window.__f"));
+            say("3h scroll: " + js(a, "window.__f"));
             t = System.nanoTime();
             js(a, "document.querySelector('#export').click()");
             until(a, "окно экспорта", "document.querySelector('#sheet .btn.main')", 10);
@@ -185,7 +195,7 @@ public class DeviceTest {
                 Thread.sleep(1000);
             }
             assertFalse("экспорт закончился в фоне", WorkService.busy(WorkService.EXPORT, "long"));
-            say("2h export in " + (System.nanoTime() - t) / 1000000000 + " s, memory " + peak + " MB, " + gallery("Длинный фильм", 7200000));
+            say("3h export in " + (System.nanoTime() - t) / 1000000000 + " s, memory " + peak + " MB, " + gallery("Длинный фильм", 10800000));
             a.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED);
             assertFalse(new File(dir, "mix").exists());
         } finally {
@@ -278,9 +288,9 @@ public class DeviceTest {
     /** Весь путь: видео → реплики с именами → запись → MP4 в галерее. */
     @Test
     public void wholePath() throws Exception {
-        sample("projects/test/source");
         try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
             until(a, "главный экран", "document.querySelector('.new') && window.dublabImport", 60);
+            sample("projects/test/source"); // после запуска: папки без проекта приложение на старте убирает
             long t = System.nanoTime();
             js(a, "dublabImport('test','Коза на крыше.mp4')");
             until(a, "экран обработки", "!document.querySelector('#process').hidden", 30);
@@ -323,6 +333,13 @@ public class DeviceTest {
                 js(a, "document.querySelector('.ctl .hot').click()");
                 until(a, "следующая реплика", "document.querySelector('.cnt').textContent.startsWith('Реплика " + (i + 1) + " из')", 10);
             }
+            // «Вылет» посреди озвучки: страница открывается заново на той же реплике, записи на месте.
+            say("status: " + js(a, "document.querySelector('#saved').textContent"));
+            Thread.sleep(1200);
+            js(a, "location.reload()");
+            Thread.sleep(1500);
+            until(a, "возврат на то же место", "document.querySelector('#booth:not([hidden]) .cnt')?.textContent.startsWith('Реплика 3 из')", 30);
+            say("restored: " + js(a, "document.querySelector('.cnt').textContent + ' / ' + document.querySelector('#saved').textContent"));
             js(a, "document.querySelector('#booth .hd .ico').click()");
             Thread.sleep(1000);
             js(a, "document.querySelector('#m-dub').click(); document.querySelector('#play').click()");
