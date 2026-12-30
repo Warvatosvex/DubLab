@@ -4,4 +4,5 @@
     <string name="title_activity_main">DubLab</string>
     <string name="package_name">app.dublab.studio</string>
     <string name="custom_url_scheme">app.dublab.studio</string>
+    <string name="open_pack">Озвучка с другом</string>
 </resources>

@@ -230,7 +230,7 @@ export class Timeline {
     if (y >= NAME_Y - 2 && y < LANES.speech[0] + LANES.speech[1] + 3) {
       if (sel) {
         const d0 = Math.abs(x - this.x(sel.t0)), d1 = Math.abs(x - this.x(sel.t1)), a = sel.t0, b = sel.t1, off = sel.take?.offset;
-        if (Math.min(d0, d1) < 16) return d0 < d1
+        if (Math.min(d0, d1) < 16 && !this.cb.locked?.('edge', sel)) return d0 < d1
           ? { kind: 'edge', seg: sel, drag: d => { sel.t0 = clamp(a + d, 0, b - 0.2); if (sel.take) sel.take.offset = off + a - sel.t0; } }
           : { kind: 'edge', seg: sel, drag: d => { sel.t1 = clamp(b + d, a + 0.2, p.duration); } };
       }
@@ -240,14 +240,14 @@ export class Timeline {
     if (inLane(LANES.dub)) {
       const s = p.segs.find(q => q.dub && (q.take ? t >= takeStart(q) && t <= takeStart(q) + q.take.dur : t >= q.t0 && t <= q.t1));
       if (!s) return null;
-      if (s.id === this.sel && s.take) { const o = s.take.offset; return { kind: 'take', seg: s, drag: d => { s.take.offset = clamp(o + d, -s.t0, p.duration); } }; }
+      if (s.id === this.sel && s.take && !this.cb.locked?.('take', s.take)) { const o = s.take.offset; return { kind: 'take', seg: s, drag: d => { s.take.offset = clamp(o + d, -s.t0, p.duration); } }; }
       return { kind: 'seg', seg: s };
     }
     if (inLane(LANES.sfx)) {
       const f = p.sfx.find(q => t >= q.t && t <= q.t + Math.max(q.dur, 24 / this.pps));
       if (!f) return null;
       const o = f.t;
-      return { kind: 'sfx', sfx: f, ...(f.id === this.selSfx && { drag: d => { f.t = clamp(o + d, 0, p.duration); } }) };
+      return { kind: 'sfx', sfx: f, ...(f.id === this.selSfx && !this.cb.locked?.('take', f) && { drag: d => { f.t = clamp(o + d, 0, p.duration); } }) };
     }
     return null;
   }

@@ -1,6 +1,7 @@
 package app.dublab.studio;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +11,7 @@ import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.WindowManager;
 import androidx.activity.result.ActivityResult;
+import androidx.core.content.FileProvider;
 import com.arthenica.ffmpegkit.FFmpegKit;
 import com.arthenica.ffmpegkit.FFmpegSession;
 import com.arthenica.ffmpegkit.FFprobeKit;
@@ -30,6 +32,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,7 +117,91 @@ public class DubPlugin extends Plugin {
     public void exists(PluginCall call) {
         async(call, () -> {
             JSObject r = new JSObject();
-            r.put("exists", resolve(call.getString("path")).exists());
+            File f = resolve(call.getString("path"));
+            r.put("exists", f.exists());
+            r.put("size", f.length());
+            call.resolve(r);
+        });
+    }
+
+    /** Кусок файла: len байт начиная с from. Нужен обмену с другом, чтобы не читать файл целиком. */
+    @PluginMethod
+    public void readFile(PluginCall call) {
+        async(call, () -> {
+            long from = call.getData().getLong("from");
+            int len = Math.min(call.getInt("len", 0), 8 << 20);
+            byte[] b = new byte[len];
+            int n = 0;
+            try (RandomAccessFile f = new RandomAccessFile(resolve(call.getString("path")), "r")) {
+                f.seek(from);
+                for (int k; n < len && (k = f.read(b, n, len - n)) > 0; ) n += k;
+            }
+            JSObject r = new JSObject();
+            r.put("data", Base64.encodeToString(b, 0, n, Base64.NO_WRAP));
+            call.resolve(r);
+        });
+    }
+
+    // ---------- обмен файлами ----------
+
+    /** Системное окно «Поделиться»: { path, name } или { text } */
+    @PluginMethod
+    public void share(PluginCall call) {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            String path = call.getString("path"), text = call.getString("text");
+            if (path != null) {
+                Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", resolve(path));
+                i.setType("application/octet-stream");
+                i.putExtra(Intent.EXTRA_STREAM, uri);
+                i.setClipData(ClipData.newRawUri(call.getString("name", "DubLab"), uri));
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } else {
+                i.setType("text/plain");
+                i.putExtra(Intent.EXTRA_TEXT, text);
+            }
+            getActivity().startActivity(Intent.createChooser(i, null));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Не удалось открыть «Поделиться»: " + e.getMessage());
+        }
+    }
+
+    private Uri opened; // файл, который открыли через DubLab из другого приложения
+
+    private boolean open(Intent i) {
+        if (i == null || (i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false;
+        Uri u = null;
+        if (Intent.ACTION_VIEW.equals(i.getAction())) u = i.getData();
+        else if (Intent.ACTION_SEND.equals(i.getAction())) u = i.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (u == null || !ContentResolver.SCHEME_CONTENT.equals(u.getScheme())) return false;
+        opened = u;
+        return true;
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        if (open(intent)) notifyListeners("incoming", new JSObject());
+    }
+
+    /** Забрать открытый файл в dest. Без name в ответе — файла нет. */
+    @PluginMethod
+    public void incoming(PluginCall call) {
+        Uri uri = opened;
+        opened = null;
+        if (uri == null) {
+            call.resolve(new JSObject());
+            return;
+        }
+        getActivity().setIntent(new Intent()); // при пересоздании экрана не открывать тот же файл второй раз
+        async(call, () -> {
+            try (InputStream in = getContext().getContentResolver().openInputStream(uri); OutputStream os = new FileOutputStream(resolveForWrite(call.getString("dest")))) {
+                if (in == null) throw new IOException("Файл не читается");
+                copy(in, os, -1, "incoming");
+            }
+            JSObject r = new JSObject();
+            r.put("name", "file");
             call.resolve(r);
         });
     }

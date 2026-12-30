@@ -223,6 +223,58 @@ public class DeviceTest {
         throw new AssertionError("Не дождались: " + what + ". Экран: " + js(a, "document.body.innerText.slice(0,600)"));
     }
 
+    /** Комната на настоящем Android: публичные релеи, прямое соединение, ход, копия сцены для друга. */
+    @Test
+    public void friendRoom() throws Exception {
+        File dir = sample("projects/duo/video.mp4").getParentFile();
+        JSONArray cs = new JSONArray(), segs = new JSONArray();
+        String[] names = {"Лина", "Тимур", "Степан"};
+        for (int i = 0; i < 3; i++) cs.put(new JSONObject().put("id", "c" + i).put("name", names[i]).put("color", "#4fb8ff"));
+        for (int i = 0; i < 12; i++) segs.put(new JSONObject().put("id", "s" + i).put("t0", 2 + i * 5).put("t1", 5 + i * 5).put("text", "Реплика " + i).put("ch", "c" + i % 3).put("dub", true).put("take", JSONObject.NULL));
+        JSONObject p = new JSONObject().put("v", 1).put("ver", 4).put("id", "duo").put("name", "Сцена на двоих").put("duration", 72.25).put("hasAudio", true).put("stems", false)
+            .put("video", "projects/duo/video.mp4").put("characters", cs).put("segs", segs).put("sfx", new JSONArray())
+            .put("an", new JSONObject().put("status", "done").put("ver", 4)).put("mix", new JSONObject().put("bg", 1).put("bgOn", true).put("voice", 1).put("duck", 0.15));
+        Files.write(new File(dir, "project.json").toPath(), p.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "peaks-mix.bin").toPath(), new byte[7225]);
+        File index = new File(ctx.getFilesDir(), "index.json");
+        Files.write(index.toPath(), new JSONArray().put(new JSONObject().put("id", "duo").put("name", "Сцена на двоих").put("duration", 72.25).put("updated", 1).put("lines", 12).put("dubbed", 0).put("names", new JSONArray())).toString().getBytes(StandardCharsets.UTF_8));
+        try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
+            until(a, "проект в списке", "document.querySelector('.proj')", 60);
+            js(a, "document.querySelector('.proj button').click()");
+            until(a, "редактор", "!document.querySelector('#editor').hidden", 60);
+            js(a, "document.querySelector('#duo').click(); document.querySelector('#sheet .card .main').click()");
+            until(a, "код комнаты", "document.querySelector('.big')", 20);
+            // Друг — вторая сторона в той же странице, но связь идёт через настоящие релеи.
+            js(a, "window.G = { hello: null, n: 0 }; (async () => { const L = await import('/js/link.js'); const l = G.l = new L.Link({ role: 'guest', code: L.cleanCode(document.querySelector('.big').textContent), keys: await L.newKeys(), info: () => ({ nick: 'Олег' }), onPeer: () => { G.met = true; }, onMessage: (m, b) => { if (m.t === 'hello') G.hello = m; if (m.t === 'data') { G.n += b.length; G.size = m.size; } } }); G.beat = setInterval(() => l.send({ t: 'hello', nick: 'Олег', rows: 1 }, null, true), 2000); })().catch(e => { G.err = String(e); })");
+            try {
+                until(a, "друг вошёл", "G.met && document.querySelector('.turn.my')", 90);
+            } finally {
+                say("relays: " + js(a, "G.err || G.l?.relay?.all.map(s => s.url.split('/')[2] + ' ' + s.ready).join(', ')"));
+            }
+            js(a, "document.querySelector('#room .cast button').click(); document.querySelector('#room footer .main').click()");
+            until(a, "ход перешёл к другу", "G.hello && G.hello.draft.turn === 'guest' && /Ход: Олег/.test(document.querySelector('.turn').textContent)", 30);
+            js(a, "G.l.send({ t: 'pick', ids: ['c1', 'c2'], rev: G.hello.draft.rev }, null, true)");
+            until(a, "роли распределены", "/Роли распределены/.test(document.querySelector('.turn').textContent)", 30);
+            until(a, "звук и картинка для друга готовы", "G.hello.files.sound?.size && (G.hello.files.picture?.size || G.hello.files.picture?.error)", 120);
+            say("friend copy: " + js(a, "JSON.stringify(G.hello.files)"));
+            assertEquals("аппаратный кодек сделал лёгкую копию", "true", js(a, "!!G.hello.files.picture.size"));
+            js(a, "G.l.send({ t: 'get', q: 1, k: 'sound', from: 0 })");
+            until(a, "кусок звука дошёл", "G.n === 48000 || G.n === G.size", 30);
+            int direct = 0;
+            for (int i = 0; i < 60 && direct == 0; i++) {
+                if ("true".equals(js(a, "!!G.l.direct"))) direct = i + 1;
+                Thread.sleep(500);
+            }
+            say("friend room ok, direct link: " + (direct > 0 ? "yes" : "no") + ", status: " + js(a, "document.querySelector('.title2').textContent"));
+            js(a, "document.querySelector('#room footer .main').click()");
+            until(a, "редактор со статусами", "/Озвучивает Олег/.test(document.querySelector('#lines').textContent) && /Ваша реплика/.test(document.querySelector('#lines').textContent)", 20);
+            js(a, "clearInterval(G.beat); G.l.close()");
+        } finally {
+            Exporter.wipe(dir);
+            index.delete();
+        }
+    }
+
     /** Весь путь: видео → реплики с именами → запись → MP4 в галерее. */
     @Test
     public void wholePath() throws Exception {

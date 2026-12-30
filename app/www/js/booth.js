@@ -39,7 +39,7 @@ export class Booth {
 
   show() {
     const p = this.getProject(), s = this.seg, c = charOf(p, s), k = p.segs.indexOf(s), done = this.list.filter(x => x.take).length;
-    const near = q => q && Math.abs(q.t0 - s.t0) < 25 ? h('p', { class: 'nb' }, charOf(p, q).name === NONAME ? '' : h('b', { style: `color:${charOf(p, q).color}` }, charOf(p, q).name + ' '), q.text || '…') : null;
+    const near = q => q && Math.abs(q.t0 - s.t0) < 25 ? h('p', { class: 'nb' }, charOf(p, q).name === NONAME ? '' : h('b', { style: `color:${charOf(p, q).color}` }, charOf(p, q).name + (this.whose?.(q) || '') + ' '), q.text || '…') : null;
     this.el.style.setProperty('--c', c.color);
     this.el.replaceChildren(
       h('div', { class: 'hd' }, h('button', { class: 'ico', 'aria-label': 'Закончить озвучку', onclick: () => this.close() }, icon(I.close)),

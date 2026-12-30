@@ -24,6 +24,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- Файл .dubpack из Telegram или проводника: своего типа у него нет, приходит как «неизвестный файл». -->
+            <intent-filter android:label="@string/open_pack">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/zip" />
+            </intent-filter>
+            <intent-filter android:label="@string/open_pack">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/zip" />
+            </intent-filter>
+
         </activity>
 
         <service
@@ -44,8 +59,9 @@
 
     <!-- Permissions -->
 
-    <!-- Сети приложение не использует: разрешение нужно WebView, чтобы открыть собственные экраны из APK. -->
+    <!-- Сеть нужна только совместной озвучке с другом. Разбор, запись и экспорт работают без интернета. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />

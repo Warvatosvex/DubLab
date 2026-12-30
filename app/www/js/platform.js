@@ -14,6 +14,7 @@ export async function init() {
   Dub.addListener('progress', e => listeners.get(e.id)?.(e.p));
   Dub.addListener('analysis', e => onAnalysis?.(e));
   Dub.addListener('export', e => onExport?.(e));
+  Dub.addListener('incoming', () => onIncoming?.());
 }
 
 async function withProgress(id, cb, fn) {
@@ -69,6 +70,24 @@ export async function write(path, data) {
     await Dub.writeFile({ path, data: toB64(u8.subarray(o, o + step)), append: o > 0 });
 }
 
+/** Дописать кусок в конец файла; first — начать файл заново */
+export async function append(path, u8, first = false) {
+  if (isNative) return Dub.writeFile({ path, data: toB64(u8), append: !first });
+  const old = first ? null : await idb('readonly', s => s.get(path));
+  return write(path, new Uint8Array(await new Blob(old ? [old, u8] : [u8]).arrayBuffer()));
+}
+export async function size(path) {
+  if (isNative) return (await Dub.exists({ path })).size ?? 0;
+  return (await idb('readonly', s => s.get(path)))?.size ?? 0;
+}
+/** Кусок файла: большие файлы целиком в память не читаем */
+export async function readPart(path, from, len) {
+  if (!isNative) return new Uint8Array(await (await idb('readonly', s => s.get(path))).slice(from, from + len).arrayBuffer());
+  const s = atob((await Dub.readFile({ path, from, len })).data), u = new Uint8Array(s.length);
+  for (let i = 0; i < u.length; i++) u[i] = s.charCodeAt(i);
+  return u;
+}
+
 export async function exists(path) {
   if (isNative) return (await Dub.exists({ path })).exists;
   return !!(await idb('readonly', s => s.getKey(path)));
@@ -117,6 +136,10 @@ export function ffmpeg(args, duration, onProgress) {
   return withProgress(id, onProgress, () => Dub.ffmpeg({ id, duration, args: ['-y', '-hide_banner', ...args] }));
 }
 export const move = (from, to) => Dub.move({ from, to });
+/** Системное окно «Поделиться»: файл или текст */
+export const share = o => Dub.share(o);
+/** Файл .dubpack, который открыли из Telegram или проводника: переложить в dest */
+export const incoming = async dest => (await Dub?.incoming?.({ dest }))?.name || null;
 export const freeSpace = async () => (await Dub.info()).free;
 /** Сырой звук → файл волны; считает Android потоком, в память страницы звук не попадает */
 export const peaksOf = (raw, out, rate) => Dub.peaks({ raw, out, rate });
@@ -124,7 +147,8 @@ export const tidy = async keep => { try { await Dub?.tidy({ keep }); } catch { /
 export async function keepAwake(on) { try { await Dub?.keepAwake({ on }); } catch { /* не критично */ } }
 
 // ---------- разбор и экспорт в фоне ----------
-let onAnalysis = null, onExport = null;
+let onAnalysis = null, onExport = null, onIncoming = null;
+export const listenIncoming = f => { onIncoming = f; };
 export const listenAnalysis = f => { onAnalysis = f; };
 export const listenExport = f => { onExport = f; };
 export const analyze = (id, title, folder, video, duration, lang) => Dub.analyze({ id, title, dir: folder, video, duration, lang });

@@ -11,6 +11,8 @@ import { parseSubtitles, decodeText } from './subtitles.js';
 import { readState, readAnalysis, applyAnalysis, upgrade, VERSION } from './analysis.js';
 import { buildMixdown } from './mixdown.js';
 import { VirtualList } from './list.js';
+import { coopUi } from './coop-ui.js';
+import { me, owner, ready, takeBy, friendName } from './coop.js';
 
 const settings = { latency: 0, monitor: false, denoise: false };
 const saveSettings = () => P.write('settings.json', JSON.stringify(settings));
@@ -62,15 +64,16 @@ window.dublabBack = () => {
   if (!$('#sheet').hidden) { closeSheet(); return true; }
   if (!$('#booth').hidden) { booth.close(); return true; }
   if (aiming) { stopAim(); return true; }
+  if (p && !$('#room').hidden) { guard(p.video && (me(p) === 'host' || p.room.draft.started) ? () => openEditor(p) : goHome)(); return true; }
   if (p || proc) { guard(goHome)(); return true; }
   return false;
 };
 
 // ---------- список проектов ----------
-const screen = name => { for (const x of ['home', 'process', 'editor']) $('#' + x).hidden = x !== name; };
+const screen = name => { for (const x of ['home', 'process', 'room', 'editor']) $('#' + x).hidden = x !== name; };
 const runText = id => { const x = live.get(id); return x == null ? 'Обработка не закончена' : x >= 1 ? 'Почти готово, откройте' : `Анализирую видео · ${Math.floor((0.08 + 0.86 * x) * 100)}%`; };
 async function goHome() {
-  engine.pause(); await save.flush(); p = proc = null; sel = filter = null;
+  engine.pause(); await save.flush(); duo.coop.detach(); p = proc = null; P.keepAwake(false); sel = filter = null;
   video.removeAttribute('src'); video.load(); const home = $('#home'); screen('home');
   const list = await M.loadIndex();
   for (const x of list) if (x.run && !live.has(x.id)) { const st = await readState(x.id); if (st?.progress) live.set(x.id, st.done ? 1 : st.progress); }
@@ -79,7 +82,7 @@ async function goHome() {
     return h('div', { class: 'proj' },
       h('button', { onclick: guard(() => openProject(x.id)) }, u ? h('img', { src: u, alt: '' }) : h('div', { class: 'ph' }),
         h('div', { style: 'min-width:0' }, h('b', {}, x.name),
-          h('div', { class: 'dim small', 'data-run': x.run || exports.has(x.id) ? x.id : null }, exports.has(x.id) ? exportText(x.id) : x.run ? runText(x.id) : `${fmt(x.duration)} · ${x.lines ? x.dubbed ? `озвучено ${x.dubbed} из ${x.lines}` : plural(x.lines, 'реплика', 'реплики', 'реплик') : 'без реплик'}`),
+          h('div', { class: 'dim small', 'data-run': x.run || exports.has(x.id) ? x.id : null }, exports.has(x.id) ? exportText(x.id) : x.run ? runText(x.id) : `${x.room ? `С другом${x.room.friend ? ` (${x.room.friend})` : ''} · ` : ''}${fmt(x.duration)} · ${x.lines ? x.dubbed ? `озвучено ${x.dubbed} из ${x.lines}` : plural(x.lines, 'реплика', 'реплики', 'реплик') : 'без реплик'}`),
           h('div', { class: 'names' }, x.names.map(([n, c]) => h('span', { style: `color:${c}` }, n))))),
       h('button', { class: 'ico', 'aria-label': 'Удалить проект', onclick: () => confirmSheet('Удалить проект?', `«${x.name}», все записи и копия видео внутри приложения. Исходный файл в телефоне останется.`, 'Удалить', async () => { toast('Удаляю'); await P.analyzeCancel(x.id); await P.exportCancel(x.id); exports.delete(x.id); live.delete(x.id); await M.deleteProject(x.id); await goHome(); }) },
         svg('M6 7h12M10 7V5h4v2M8 7l1 12h6l1-12')));
@@ -87,6 +90,7 @@ async function goHome() {
   home.replaceChildren(
     h('header', {}, h('h1', {}, 'DubLab'), h('button', { class: 'ico', 'aria-label': 'Настройки', onclick: settingsSheet }, svg('M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5'))),
     h('button', { class: 'new', onclick: guard(createProject) }, svg('M12 5v14M5 12h14'), h('div', {}, h('b', {}, 'Открыть видео'), h('span', {}, 'Серия или фильм до 2 часов: MP4, MOV, MKV'))),
+    h('button', { class: 'new second', onclick: () => duo.entry() }, svg('M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20c.4-3.6 3-5.5 6.5-5.5s6.1 1.9 6.5 5.5M16 4.3a3.5 3.5 0 0 1 0 6.5M18 14.9c2 .7 3.2 2.4 3.5 5.1'), h('div', {}, h('b', {}, 'Озвучить с другом'), h('span', {}, 'По коду комнаты или файлом'))),
     ...(rows.length ? rows : [h('p', { class: 'empty' }, 'Здесь появятся ваши серии и фильмы. Из проекта можно выйти в любой момент: записи и правки сохраняются сами.')]));
 }
 function svg(d) {
@@ -208,12 +212,29 @@ async function openProject(id) {
   const q = await M.loadProject(id);
   if (q.hasAudio && ((!q.an && !q.segs.length) || ['run', 'stopped'].includes(q.an?.status))) { q.an ??= { n: 0, want: 'auto' }; return runProcess(q); }
   if (await upgrade(q)) await M.saveProject(q);
+  if (q.room && (!q.video || !q.room.draft.started)) return openRoom(q);
   await openEditor(q);
 }
+/** Комната совместной озвучки: код, роли, загрузка сцены */
+async function openRoom(q) {
+  engine.pause(); if (p !== q) { await save.flush(); proc = null; p = q; filter = sel = null; }
+  duo.coop.attach(q); P.keepAwake(true); screen('room'); duo.openRoomView();
+}
+let stale = null; // сцена обновилась во время записи или просмотра: перечитаем, когда освободится
+async function newScene(q, old) {
+  if (q.video?.endsWith('.mp4') && old) P.url(q.video).then(u => thumbOf(u, q.id, Math.min(q.duration * 0.12, 60)));
+  if (p !== q || $('#editor').hidden) { if (old) dropFile(old); return; }
+  stale = [...(stale || []), ...(old ? [old] : [])];
+}
+async function freshScene() {
+  const drop = stale, t = engine.t; stale = null; await loadPeaks(); if (!p) return; await reload(); engine.seek(t); for (const f of drop) dropFile(f);
+}
 async function openEditor(q) {
+  if (p && p !== q) await save.flush();
+  duo.coop.attach(q); stale = null;
   proc = null; p = q; filter = sel = null; engine.mode = 'orig'; P.keepAwake(false);
   $('#title').textContent = p.name; showExport();
-  await loadPeaks(); screen('editor'); $('#work').scrollTop = 0; await reload(); setMode('orig'); engine.seek(0);
+  await loadPeaks(); screen('editor'); $('#m-dub').textContent = p.room ? 'Дубляж' : 'Мой дубляж'; $('#work').scrollTop = 0; await reload(); if (p.room) $('#work').scrollTop = $('#chips').offsetTop; setMode('orig'); engine.seek(0);
 }
 async function loadPeaks() {
   peaks = {};
@@ -228,7 +249,7 @@ async function reload() {
   render();
 }
 /** После правки данных */
-function touched() { engine.refresh(); timeline.changed(); save(); }
+function touched() { if (engine.p === p) { engine.refresh(); timeline.changed(); } save(); duo.coop.changed(); }
 function render() { renderChips(); renderLines(); timeline.filter = filter; timeline.sel = sel; timeline.changed(); renderLanes(); lastNow = null; }
 function renderLanes() {
   const on = p.stems && p.mix.bgOn !== false, b = $('#bgsw');
@@ -245,14 +266,21 @@ function renderChips() {
   const x = nav.scrollLeft;
   nav.replaceChildren(
     h('button', { class: 'chip all', 'aria-pressed': String(!filter), onclick: () => { filter = null; render(); } }, 'Все', h('i', {}, p.segs.length)),
-    ...cs.map(c => h('button', { class: 'chip', style: `--c:${c.color}`, 'aria-pressed': String(filter === c.id), onclick: () => { if (filter === c.id) (c.name === M.NONAME ? namelessSheet() : nameSheet(c)); else { filter = c.id; render(); } } },
-      c.name, h('i', {}, n.get(c.id)), filter === c.id && svg('M5 19l1-4L16 5l3 3L9 18z'))));
+    ...cs.map(c => h('button', { class: 'chip', style: `--c:${c.color}`, 'aria-pressed': String(filter === c.id), onclick: () => { if (filter === c.id) p.room?.role === 'guest' ? (filter = null, render()) : (c.name === M.NONAME ? namelessSheet() : nameSheet(c)); else { filter = c.id; render(); } } },
+      c.name, h('i', {}, n.get(c.id)), filter === c.id && p.room?.role !== 'guest' && svg('M5 19l1-4L16 5l3 3L9 18z'))));
   nav.scrollLeft = x;
 }
 
 const byLines = n => (a, b) => (a.name === M.NONAME) - (b.name === M.NONAME) || n.get(b.id) - n.get(a.id);
 
 function renderHead() {
+  $('#start').textContent = 'Начать озвучку'; $('#start').classList.remove('quiet2'); $('#duo').hidden = !!p.room; $('#export').hidden = p.room?.role === 'guest'; $('#addline').hidden = p.room?.role === 'guest';
+  if (p.room) {
+    const go = duo.main(p), el = duo.head(p), box = $('#listhead'); box.hidden = $('#go').hidden = false;
+    $('#start').textContent = go.text; $('#start').classList.toggle('quiet2', !!go.quiet);
+    if (box.firstElementChild?.outerHTML !== el.outerHTML || box.children.length > 1) box.replaceChildren(el);
+    return;
+  }
   const v = visible(), on = v.filter(s => s.dub).length, done = v.filter(M.isDubbed).length, box = $('#listhead');
   box.hidden = $('#go').hidden = !p.segs.length;
   const all = h('input', { type: 'checkbox', checked: on === v.length && on > 0, 'aria-label': 'Отметить все', onchange: e => { for (const s of v) s.dub = e.target.checked; touched(); renderLines(); } });
@@ -268,12 +296,24 @@ function renderLines() {
 $('#addline').onclick = () => addLine();
 function lineEl(s) {
   const c = M.charOf(p, s);
+  if (p.room) return duoLine(s, c);
   return h('div', { class: 'ln' + (s.id === sel ? ' on' : '') + (s.id === lastNow ? ' now' : ''), id: 'l-' + s.id, style: `--c:${c.color}` },
     h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: s.dub, 'aria-label': 'Переозвучить эту реплику', onchange: e => { s.dub = e.target.checked; touched(); renderHead(); } })),
     h('button', { class: 'body', onclick: () => { engine.pause(); engine.seek(s.t0 + 0.05); select(s.id); lineSheet(s); } },
       h('span', { class: 'meta' }, h('b', { class: 'who' }, c.name), h('span', {}, fmt(s.t0)), s.take && h('span', { class: 'ok' }, 'записано')),
       h('span', { class: 'tx' + (s.text ? '' : ' none') }, s.text || 'Без текста')));
 }
+/** Реплика в совместной озвучке: чья она, готова ли, и одна кнопка справа */
+function duoLine(s, c) {
+  const st = duo.state(p, s), can = st.mine && !st.play;
+  return h('div', { class: `ln duo-${st.c}` + (s.id === sel ? ' on' : '') + (s.id === lastNow ? ' now' : ''), id: 'l-' + s.id, style: `--c:${c.color}` },
+    h('button', { class: 'body', onclick: () => { engine.pause(); engine.seek(s.t0 + 0.05); select(s.id); lineSheet(s); } },
+      h('span', { class: 'meta' }, h('b', { class: 'who' }, c.name), h('span', {}, fmt(s.t0)), h('span', { class: 'st' }, st.t)),
+      h('span', { class: 'tx' + (s.text ? '' : ' none') }, s.text || 'Без текста')),
+    st.play ? h('button', { class: 'act', 'aria-label': 'Послушать запись', onclick: guard(() => { select(s.id); return engine.playing ? engine.pause() : listen(s, 'dub'); }) }, svg(ICON.play))
+      : h('button', { class: 'act rec', disabled: !can, 'aria-label': can ? 'Записать эту реплику' : 'Записывает не вы', onclick: () => { const q = mineLines(); record(q, q.indexOf(s)); } }, h('i')));
+}
+const mineLines = () => p.segs.filter(s => owner(p, s) === me(p));
 const refreshLine = s => list.refresh(s);
 
 function select(id) {
@@ -298,7 +338,8 @@ function addLine() {
 const booth = new Booth($('#booth'), {
   engine, getProject: () => p, settings, toast, onTake: putTake,
   speech: () => peaks.vocals || peaks.mix, takePeaks: s => timeline.cb.takePeaks(s),
-  onClose: s => leaveBooth(s), onFinish: s => { leaveBooth(s); finishedSheet(); },
+  onClose: s => leaveBooth(s), onFinish: s => { leaveBooth(s); if (p.room) duoFinished(); else finishedSheet(); },
+  whose: s => p.room && owner(p, s) && owner(p, s) !== me(p) ? ` (${friendName(p).toLowerCase() === 'друг' ? 'друг' : friendName(p)})` : '',
 });
 function leaveBooth(s) {
   $('#editor').classList.remove('dubbing'); setMode('dub'); render(); timeline.resize();
@@ -306,6 +347,7 @@ function leaveBooth(s) {
 }
 async function putTake(s, take) {
   const old = s.take; if (old) take.gain = old.gain;
+  if (p.room) take.by = me(p);
   s.take = take; s.dub = true; timeline.takePeaks.delete(s.id); touched();
   await save.flush();
   if (old) { engine.forget(old.path); dropFile(old.path); }
@@ -356,6 +398,12 @@ function finishedSheet() {
     left > 0 && btn('Озвучить других', startSheet, 'wide'), btn('Экспорт в MP4', exportSheet, 'main wide'));
 }
 
+function duoFinished() {
+  const go = duo.main(p), left = mineLines().filter(s => !ready(p, s)).length;
+  sheet(left ? 'Реплики пройдены' : 'Ваши реплики готовы', h('p', { class: 'dim' }, left ? `Пропущено: ${plural(left, 'реплика', 'реплики', 'реплик')}.` : go.quiet && me(p) === 'host' ? 'Когда друг запишет свои, здесь появится кнопка «Собрать общий дубляж».' : go.quiet ? `Общий ролик соберёт ${p.room.friend || 'друг'}.` : 'Можно переходить к следующему шагу.'),
+    btn('Посмотреть сцену', () => { closeSheet(); setMode('dub'); engine.seek(0); return engine.play(); }, go.quiet ? 'main wide' : 'wide'), !go.quiet && btn(go.text, () => { closeSheet(); return go.run(); }, 'main wide'));
+}
+
 /** Аудиофайл → Float32 моно или стерео */
 async function pickAudio(tmp) {
   const f = await P.pick(tmp, { types: ['audio/*', 'video/*', 'application/ogg'], accept: 'audio/*' });
@@ -374,25 +422,40 @@ async function importTake(s) {
 // ---------- панели реплики и имени ----------
 function lineSheet(s) {
   const c = M.charOf(p, s);
+  if (p.room && (p.room.role === 'guest' || owner(p, s) !== 'host')) { // чужую реплику можно прочитать и послушать
+    const mine = owner(p, s) === me(p), host = p.room.role === 'host', st = duo.state(p, s);
+    return sheet('Реплика',
+      h('div', { class: 'rowline', style: `--c:${c.color}` }, h('b', { style: `color:${c.color}` }, c.name), h('span', { class: 'dim small num' }, `${fmt(s.t0, true)} · ${st.t}`)),
+      h('p', { class: 'full' }, s.text || 'Без текста'),
+      h('div', { class: 'two' }, btn('Оригинал', () => listen(s, 'orig')), Object.assign(btn(takeBy(s) === me(p) ? 'Моя запись' : 'Запись друга', () => listen(s, 'dub')), { disabled: !s.take })),
+      mine && btn(ready(p, s) ? 'Записать заново' : 'Записать', () => { const q = mineLines(); record(q, q.indexOf(s)); }, 'rec wide'),
+      mine && s.take && btn('Точная настройка', () => tuneSheet(s), 'wide quiet'),
+      host && btn('Исправить текст или героя', () => editLine(s), 'wide quiet'));
+  }
+  editLine(s);
+}
+function editLine(s) {
+  const c = M.charOf(p, s), mine = !p.room || owner(p, s) === me(p);
   sheet('Реплика',
     h('div', { class: 'rowline', style: `--c:${c.color}` }, h('button', { class: 'chip', 'aria-label': 'Сменить имя', onclick: () => whoSheet(s) }, c.name, svg('M5 19l1-4L16 5l3 3L9 18z')), h('span', { class: 'dim small num' }, `${fmt(s.t0, true)} · ${(s.t1 - s.t0).toFixed(1)} с`)),
     h('div', { class: 'field' }, h('textarea', { value: s.text, placeholder: 'Текст реплики', 'aria-label': 'Текст реплики', oninput: e => {
       s.text = e.target.value; save(); const t = $(`#l-${s.id} .tx`); if (t) { t.textContent = s.text || 'Без текста'; t.classList.toggle('none', !s.text); }
     } })),
     h('div', { class: 'two' }, btn('Оригинал', () => listen(s, 'orig')), Object.assign(btn('Моя запись', () => listen(s, 'dub')), { disabled: !s.take })),
-    btn(s.take ? 'Записать заново' : 'Записать', () => { s.dub = true; record([s]); }, 'rec wide'),
+    mine && btn(s.take ? 'Записать заново' : 'Записать', () => { s.dub = true; record([s]); }, 'rec wide'),
     btn('Точная настройка', () => tuneSheet(s), 'wide quiet'));
 }
 function tuneSheet(s) {
+  const guest = p.room?.role === 'guest', own = !p.room || !s.take || takeBy(s) === me(p);
   const edit = f => { f(); touched(); };
   sheet('Точная настройка',
-    h('div', { class: 'two' }, timeField('Начало', s.t0, v => edit(() => { const d = v - s.t0; s.t0 = clamp(v, 0, s.t1 - 0.2); if (s.take) s.take.offset -= d; p.segs.sort((a, b) => a.t0 - b.t0); })), timeField('Конец', s.t1, v => edit(() => { s.t1 = clamp(v, s.t0 + 0.2, p.duration); }))),
-    s.take && range('Сдвиг моей записи', -1.5, 1.5, 0.02, s.take.offset, v => (v > 0 ? '+' : '') + v.toFixed(2) + ' с', v => edit(() => { s.take.offset = v; })),
-    s.take && range('Громкость моей записи', 0, 2, 0.05, s.take.gain, pct, v => edit(() => { s.take.gain = v; })),
+    !guest && h('div', { class: 'two' }, timeField('Начало', s.t0, v => edit(() => { const d = v - s.t0; s.t0 = clamp(v, 0, s.t1 - 0.2); if (s.take) s.take.offset -= d; p.segs.sort((a, b) => a.t0 - b.t0); })), timeField('Конец', s.t1, v => edit(() => { s.t1 = clamp(v, s.t0 + 0.2, p.duration); }))),
+    own && s.take && range('Сдвиг моей записи', -1.5, 1.5, 0.02, s.take.offset, v => (v > 0 ? '+' : '') + v.toFixed(2) + ' с', v => edit(() => { s.take.offset = v; })),
+    own && s.take && range('Громкость моей записи', 0, 2, 0.05, s.take.gain, pct, v => edit(() => { s.take.gain = v; })),
     btn('Показать говорящего в кадре', () => { closeSheet(); startAim(s); }, 'wide'),
-    btn('Взять запись из файла', () => importTake(s), 'wide'),
-    s.take && btn('Удалить запись', () => { const t = s.take; s.take = null; touched(); closeSheet(); render(); return dropFile(t.path); }, 'wide'),
-    btn('Удалить реплику', () => confirmSheet('Удалить реплику?', 'В озвучке на этом месте останется оригинальный звук.', 'Удалить', async () => { p.segs = p.segs.filter(q => q !== s); if (s.take) await dropFile(s.take.path); sel = null; touched(); render(); }), 'wide'),
+    (!p.room || owner(p, s) === me(p)) && btn('Взять запись из файла', () => importTake(s), 'wide'),
+    own && s.take && btn('Удалить запись', () => { const t = s.take; s.take = null; touched(); closeSheet(); render(); return dropFile(t.path); }, 'wide'),
+    !guest && btn('Удалить реплику', () => confirmSheet('Удалить реплику?', 'В озвучке на этом месте останется оригинальный звук.', 'Удалить', async () => { p.segs = p.segs.filter(q => q !== s); if (s.take) await dropFile(s.take.path); sel = null; touched(); render(); }), 'wide'),
     btn('Готово', () => { closeSheet(); render(); }, 'main wide'));
 }
 const timeField = (label, v, on) => h('label', { class: 'field' }, label + ', сек', h('input', { type: 'number', inputmode: 'decimal', step: 0.1, min: 0, value: v.toFixed(2), onchange: e => { const x = parseFloat(e.target.value); if (isFinite(x)) on(x); } }));
@@ -492,7 +555,9 @@ function stopAim() { aiming = null; $('#stage').classList.remove('aim'); $('#aim
 let swallow = false; // нажатие, которым ставили рамку, не должно запускать видео
 
 // ---------- проект ----------
+const inRoom = () => p.room && (toast('Сначала выйдите из комнаты: «Роли» → «⋯» → «Выйти из комнаты». Иначе реплики у друга перестанут совпадать.'), true);
 function restartAnalysis(want) {
+  if (inRoom()) return;
   const go = async () => {
     const q = p, d = M.dir(q.id); closeSheet(); engine.pause(); await save.flush(); p = null;
     showProcess(q.id, q.name); $('#ptext').textContent = 'Начинаю заново…';
@@ -503,6 +568,7 @@ function restartAnalysis(want) {
   return p.segs.some(s => s.take || s.who) ? confirmSheet('Распознать заново?', 'Реплики, правки и ваши записи к ним в этом проекте будут удалены.', 'Распознать', go) : go();
 }
 async function importSubs() {
+  if (inRoom()) return;
   const tmp = `${M.dir(p.id)}/subs.tmp`;
   const f = await P.pick(tmp, { types: ['application/x-subrip', 'text/*', 'application/octet-stream'], accept: '.srt,.vtt' }); if (!f) return;
   const list = parseSubtitles(decodeText(await P.read(tmp))).filter(l => l.t0 < p.duration); await P.remove(tmp);
@@ -514,6 +580,7 @@ async function importSubs() {
   return p.segs.some(s => s.take) ? confirmSheet('Заменить реплики?', 'Текущие реплики и ваши записи к ним будут удалены.', 'Заменить', go) : go();
 }
 function projectSheet() {
+  if (p.room?.role === 'guest') return duo.more();
   const name = h('input', { value: p.name, maxLength: 120 });
   const langs = [['auto', 'Определять самому'], ['ru', 'Русский'], ['uk', 'Українська'], ['en', 'English'], ['pl', 'Polski'], ['de', 'Deutsch'], ['fr', 'Français'], ['es', 'Español'], ['it', 'Italiano'], ['ja', '日本語']];
   const lang = h('select', {}, langs.map(([v, t]) => h('option', { value: v, selected: v === (p.an?.want || 'auto') }, t)));
@@ -542,8 +609,8 @@ function mixerSheet() {
     h('b', {}, 'Свои эффекты'),
     ...p.sfx.map(f => h('div', { class: 'field' }, h('div', { class: 'rowline' }, h('span', { style: 'color:var(--text);font-size:16px' }, `${f.name} · ${fmt(f.t, true)}`),
       btn('Слушать', () => { closeSheet(); setMode('dub'); engine.seek(Math.max(0, f.t - 0.5)); return engine.play(f.t + f.dur + 0.3); }, 'small'),
-      btn('Удалить', async () => { p.sfx = p.sfx.filter(x => x !== f); touched(); await save.flush(); await dropFile(f.path); mixerSheet(); }, 'small')),
-      range('Громкость', 0, 2, 0.05, f.gain, pct, upd(v => { f.gain = v; })))),
+      p.room && (f.by || 'host') !== me(p) ? h('span', { class: 'dim small' }, 'от друга') : btn('Удалить', async () => { p.sfx = p.sfx.filter(x => x !== f); touched(); await save.flush(); await dropFile(f.path); mixerSheet(); }, 'small')),
+      (!p.room || (f.by || 'host') === me(p)) && range('Громкость', 0, 2, 0.05, f.gain, pct, upd(v => { f.gain = v; })))),
     btn(`Добавить звук на ${fmt(engine.t, true)}`, addSfx, 'wide'),
     btn('Готово', () => { closeSheet(); }, 'main wide'));
 }
@@ -553,6 +620,7 @@ async function addSfx() {
   const path = `${M.dir(p.id)}/sfx/${uid()}.wav`, ch = [a.buf.getChannelData(0)]; if (a.buf.numberOfChannels > 1) ch.push(a.buf.getChannelData(1));
   await P.write(path, encodeWav(ch, a.buf.sampleRate));
   const f = { id: uid(), name: a.name, path, t, dur: a.buf.duration, gain: 1 };
+  if (p.room) f.by = me(p);
   p.sfx.push(f); timeline.selSfx = f.id; touched(); await save.flush(); closeSheet(); toast('Эффект добавлен. Нажмите на него и потяните, чтобы сдвинуть.');
 }
 function settingsSheet() {
@@ -570,10 +638,11 @@ async function exportSheet() {
   engine.pause(); await save.flush();
   const done = p.segs.filter(M.isDubbed).length, miss = p.segs.filter(s => s.dub && !s.take).length;
   if (!done && !p.sfx.length) return toast('Пока нечего склеивать: запишите хотя бы одну реплику.');
-  sheet('Экспорт в MP4',
-    h('p', {}, `Ваших реплик: ${done}. ${p.sfx.length ? `Эффектов: ${p.sfx.length}. ` : ''}Картинка не пережимается, качество останется исходным.`),
-    miss > 0 && h('p', { class: 'dim' }, `Без вашей записи: ${plural(miss, 'реплика', 'реплики', 'реплик')}. Там останется оригинальный голос.`),
-    btn('Собрать видео', runExport, 'main wide'));
+  const his = p.room ? p.segs.filter(s => M.isDubbed(s) && takeBy(s) === 'guest').length : 0;
+  sheet(p.room ? 'Общий дубляж' : 'Экспорт в MP4',
+    h('p', {}, `${p.room ? `Ваших реплик: ${done - his}. От друга: ${his}` : `Ваших реплик: ${done}`}. ${p.sfx.length ? `Эффектов: ${p.sfx.length}. ` : ''}Картинка не пережимается, качество останется исходным.`),
+    miss > 0 && h('p', { class: 'dim' }, `${p.room ? 'Ещё не записано' : 'Без вашей записи'}: ${plural(miss, 'реплика', 'реплики', 'реплик')}. Там останется оригинальный голос.`),
+    btn(p.room ? 'Собрать общий дубляж' : 'Собрать видео', runExport, 'main wide'));
 }
 const exports = new Map(); // id → { p, name }: экспорт идёт в фоновой службе
 const trash = [];          // удалённые дубли, которые ещё читает экспорт
@@ -584,7 +653,7 @@ async function dropFile(path) {
 }
 async function runExport() {
   if (!P.isNative) return toast('Экспорт работает в приложении на телефоне. В браузере нет FFmpeg.');
-  const d = M.dir(p.id), mix = `${d}/mix`, name = `${p.name.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80)} (мой дубляж).mp4`;
+  const d = M.dir(p.id), mix = `${d}/mix`, name = `${p.name.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80)} (${p.room ? 'общий' : 'мой'} дубляж).mp4`;
   const { steps, list } = buildMixdown(p, { video: P.abs(p.video), bg: P.abs(`${d}/bg.m4a`), vocals: P.abs(`${d}/vocals.m4a`), tmp: f => P.abs(`${mix}/${f}`), out: '@OUT@', clip: P.abs }, p.hasAudio);
   await P.remove(mix).catch(() => {}); await P.write(`${mix}/list.txt`, list);
   exports.set(p.id, { p: 0, name }); showExport();
@@ -622,8 +691,9 @@ const timeline = new Timeline($('#wave'), $('#map'), {
     const c = timeline.takePeaks.get(s.id); if (c?.path === s.take.path) return c.pk;
     const pk = new Peaks(Uint8Array.from(atob(s.take.peaks), x => x.charCodeAt(0))); timeline.takePeaks.set(s.id, { path: s.take.path, pk }); return pk;
   },
+  locked: (kind, x) => !!p?.room && (kind === 'edge' ? p.room.role === 'guest' : (x.by || 'host') !== me(p)),
   tap(hit, t) {
-    if (hit?.kind === 'name') { engine.pause(); select(hit.seg.id); return whoSheet(hit.seg); }
+    if (hit?.kind === 'name' && p.room?.role !== 'guest') { engine.pause(); select(hit.seg.id); return whoSheet(hit.seg); }
     if (hit?.sfx) { select(null); timeline.selSfx = hit.sfx.id; timeline.changed(); return; }
     if (hit?.seg) { if (filter && hit.seg.ch !== filter) { filter = null; render(); } engine.pause(); select(hit.seg.id); timeline.selSfx = null; engine.seek(t); return lineSheet(hit.seg); } else if (sel) select(null);
     timeline.selSfx = null; engine.seek(t); timeline.dirty = true;
@@ -635,7 +705,8 @@ const toggle = guard(() => { if (swallow) { swallow = false; return; } if (aimin
 $('#play').onclick = $('#playbig').onclick = toggle;
 $('#m-orig').onclick = () => setMode('orig');
 $('#m-dub').onclick = () => { setMode('dub'); if (!p.segs.some(M.isDubbed) && !p.sfx.length) toast('Записей пока нет: звучит оригинал.'); };
-$('#start').onclick = startSheet;
+$('#start').onclick = guard(() => p.room ? duo.main(p).run() : startSheet());
+$('#duo').onclick = () => duo.entry(p);
 $('#bgsw').onclick = () => { toggleBg(); if (engine.mode === 'orig') toast(p.mix.bgOn ? 'Музыка и звуки включены в вашем дубляже.' : 'Музыка и звуки выключены в вашем дубляже.'); };
 $('#back').onclick = () => window.dublabBack();
 $('#mixer').onclick = mixerSheet; $('#export').onclick = guard(exportSheet);
@@ -646,7 +717,9 @@ const ICON = { play: 'M8 5.5v13l11-6.5z', pause: 'M8 6v12M16 6v12' }; let lastPl
 let before = 0;
 function loop(now) {
   const dt = Math.min(0.1, (now - before) / 1000); before = now; if (proc) drawProcess(dt);
-  if (p) {
+  const at = onAir(); if (at !== wasAir) { wasAir = at; if (p?.room) duo.coop.say(); }
+  if (p && !$('#editor').hidden) {
+    if (stale && !engine.playing && $('#booth').hidden) freshScene().catch(fail);
     engine.tick(now); booth.tick(); if ($('#booth').hidden) timeline.frame(now);
     const t = engine.t; $('#clock').textContent = fmt(t, true);
     if (lastPlay !== engine.playing) { lastPlay = engine.playing; $('#play').replaceChildren(svg(lastPlay ? ICON.pause : ICON.play)); $('#stage').classList.toggle('playing', lastPlay); }
@@ -659,15 +732,34 @@ function loop(now) {
   requestAnimationFrame(loop);
 }
 
+// ---------- совместная озвучка ----------
+/** Реплика, которую записывают прямо сейчас */
+const onAir = () => p && !$('#booth').hidden && ['lead', 'rec'].includes(booth.state) ? booth.seg.id : null; let wasAir = null;
+const showing = q => p === q && !$('#editor').hidden;
+const duo = coopUi({
+  sheet, closeSheet, btn, toast, svg, guard, settings, saveSettings, confirm: confirmSheet, exportSheet, openEditor, openRoom, goHome, importVideo,
+  flush: () => save.flush(), isBusy: () => !!(busy || proc),
+  busySheet(title) { const say = progressSheet(title); busy = 'file'; return say; }, busyEnd() { busy = null; closeSheet(); },
+  record: q => { const i = q.findIndex(s => !ready(p, s)); record(q, Math.max(0, i)); },
+  async load(id) { const q = await M.loadProject(id); await upgrade(q); await openEditor(q); return q; },
+  render: () => { if (p && !$('#editor').hidden) { prune(); if ($('#booth').hidden) render(); else renderHead(); } }, head: () => { if (p?.room && !$('#editor').hidden) renderHead(); },
+  line: s => { if (!$('#editor').hidden && $('#booth').hidden) refreshLine(s); },
+  hooks: {
+    settings, toast, dropFile, scene: newScene, forget: path => engine.forget(path), busyLine: onAir, decode: b => engine.ctx.decodeAudioData(b),
+    changed: q => { if (!showing(q)) return; if (onAir()) { engine.clips = M.clips(q); engine.mutes = M.muteIntervals(q); } else engine.refresh(); timeline.changed(); renderHead(); },
+  },
+});
+
 guard(async () => {
   await P.init();
   const b = await P.read('settings.json'); if (b) Object.assign(settings, JSON.parse(new TextDecoder().decode(b)));
   const all = await M.loadIndex(); await P.tidy(all.map(x => x.id));
   if (P.isNative) for (const x of all) { const n = await P.exportPercent(x.id); if (n >= 0) exports.set(x.id, { p: n / 100, name: '' }); }
   await goHome(); requestAnimationFrame(loop);
+  if (P.isNative && await duo.incoming()) return;
   // Обработку прервали: продолжаем с того же места, не дожидаясь нажатия.
   const last = all.find(x => x.run); if (last && P.isNative) await openProject(last.id);
 })();
 // Точка входа для проверки на эмуляторе: файл уже лежит в projects/<id>/source.
 window.dublabImport = (id, name) => { guard(importProject)(id, `${M.dir(id)}/source`, name); };
-if (!P.isNative) window.__dub = { get p() { return p; }, engine, timeline, settings, list }; // для отладки в браузере
+if (!P.isNative) window.__dub = { get p() { return p; }, coop: duo.coop, engine, timeline, settings, list }; // для отладки в браузере

@@ -24,6 +24,7 @@ export function saveProject(p) {
   const row = {
     id: p.id, name: p.name, duration: p.duration, updated: p.updated, lines: p.segs.length,
     dubbed: p.segs.filter(s => s.dub && s.take).length, names: p.characters.map(c => [c.name, c.color]).slice(0, 6), run: p.an?.status === 'run',
+    room: p.room && { id: p.room.id, code: p.room.code, role: p.room.role, friend: p.room.friend },
   };
   return chain = chain.catch(() => {}).then(async () => {
     await P.write(`${dir(p.id)}/project.json`, json);
