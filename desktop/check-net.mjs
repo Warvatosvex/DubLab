@@ -2,7 +2,7 @@
 import { lookup } from '../app/www/js/cast.js';
 import { readFileSync } from 'node:fs';
 const say = t => console.log((process.env.GITHUB_ACTIONS ? '::notice::' : '') + t);
-for (const [t, ru] of [['Fight.Club.1999.BDRip.1080p', true], ['Бойцовский клуб (1999)', true], ['Бегущий по лезвию 2049 (2017)', true], ['Остров проклятых (2010)', true], ['Dune.2021.1080p.WEB-DL', false], ['Лёд 2018', true]])
+for (const [t, ru] of [['Fight.Club.1999.BDRip.1080p', true], ['Бойцовский клуб (1999)', true], ['Бегущий по лезвию 2049 (2017)', true], ['Остров проклятых (2010)', true], ['Dune.2021.1080p.WEB-DL', false], ['Лёд 2018', true], ['sample', true], ['VID_20261230_1200', true]])
   await new Promise(r => setTimeout(r, 6000)), say(`${t}: ` + await lookup(t, ru).then(c => c ? c.slice(0, 7).map(x => x.name).join(', ') : 'не нашлось', e => 'ошибка ' + e.message));
 const s = readFileSync(new URL('../app/www/js/cloud.js', import.meta.url), 'utf8'), url = /https:\/\/[a-z]+\.supabase\.co/.exec(s)[0], apikey = /sb_publishable_[\w-]+/.exec(s)[0];
 const ask = async (n, p, o = {}) => { const r = await fetch(url + p, { ...o, headers: { apikey, 'Content-Type': 'application/json', ...o.headers } }); say(`${n}: ${r.status} ${(await r.text()).slice(0, 160)}`); return r.status; };

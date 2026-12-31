@@ -4,7 +4,7 @@
 
 // Полное имя|как ещё зовут:английское имя. * — рассказчик: его по имени обычно не называют.
 const FILMS = [
-  [/бойцовск\S* клуб|fight club/i, 'Тайлер Дёрден|Тайлер|Дёрден:Tyler Durden|Tyler; Марла Сингер|Марла:Marla Singer|Marla; *Рассказчик|Корнелиус|Руперт:Narrator|Cornelius|Rupert; Роберт Полсон|Боб|Большой Боб:Robert Paulson|Bob; Ангельское личико|Ангелочек:Angel Face; Лу:Lou; Рикки:Ricky; Хлоя:Chloe; Ричард Чеслер|Чеслер:Richard Chesler; Детектив Стерн|Стерн:Detective Stern'],
+  [/бойцовск\S* клуб|fight club/i, 'Тайлер Дёрден|Тайлер|Дёрден:Tyler Durden|Tyler; Марла Сингер|Марла:Marla Singer|Marla; *Рассказчик|Корнелиус|Руперт:Narrator|Cornelius|Rupert; Роберт Полсон|Полсен|Боб|Большой Боб:Robert Paulson|Bob; Ангельское личико|Ангелочек:Angel Face; Лу:Lou; Рикки:Ricky; Хлоя:Chloe; Ричард Чеслер|Чеслер|Кеслер:Richard Chesler; Детектив Стерн|Стерн:Detective Stern'],
   [/матриц|matrix/i, 'Нео|Андерсон|Томас Андерсон:Neo|Anderson; Морфеус|Морфиус:Morpheus; Тринити:Trinity; Агент Смит|Смит:Agent Smith|Smith; Сайфер:Cypher; Танк:Tank; Пифия|Оракул:Oracle; Свитч:Switch; Эйпок:Apoc; Дозер:Dozer; Маус:Mouse; Ниоба:Niobe'],
   [/криминальн\S* чтив|pulp fiction/i, 'Винсент Вега|Винсент:Vincent Vega|Vincent; Джулс Уиннфилд|Джулс:Jules Winnfield|Jules; Мия Уоллес|Мия:Mia Wallace|Mia; Бутч Кулидж|Бутч:Butch Coolidge|Butch; Марселлас Уоллес|Марселлас:Marsellus Wallace|Marsellus; Фабиенн:Fabienne; Ланс:Lance; Джимми:Jimmie; Виктор Вульф|Вульф:Winston Wolfe|Wolf'],
   [/побег из шоушенка|shawshank/i, 'Энди Дюфрейн|Энди|Дюфрейн:Andy Dufresne|Andy; Рэд|Рыжий|Реддинг:Red; Сэмюэл Нортон|Нортон|Начальник тюрьмы:Samuel Norton|Norton; Байрон Хэдли|Хэдли|Хедли:Byron Hadley|Hadley; Брукс Хэтлен|Брукс:Brooks Hatlen|Brooks; Томми Уильямс|Томми:Tommy Williams|Tommy; Хейвуд:Heywood; Богс:Bogs'],
@@ -117,7 +117,9 @@ export async function lookup(name, ru, signal) {
   const hits = (await get({ action: 'query', list: 'search', srlimit: 5, srsearch: `${title} ${year || ''} ${ru ? 'фильм' : 'film'}` })).query?.search || [], words = fold(title).split(/[^\p{L}\d]+/u).filter(w => w.length > 2);
   for (const h of hits.slice(0, 4)) {
     const w = (await get({ action: 'parse', page: h.title, prop: 'wikitext', redirects: 1 })).parse?.wikitext || '', top = fold(h.title + ' ' + w.slice(0, 3000));
-    // Статья должна быть про этот фильм, а не упоминать его.
+    // Статья должна быть именно про этот фильм: совпадает её заголовок или название в карточке фильма.
+    const same = x => fold(x).replace(/\(.*$/, '').replace(/[^\p{L}\d]+/gu, ' ').trim(), me = same(title), card = plain(w.slice(0, 6000)).split('\n').filter(l => /^\s*\|/.test(l) && l.includes('=')).map(l => same(l.slice(l.indexOf('=') + 1)));
+    if (same(h.title) !== me && !card.includes(me)) continue;
     if (!words.every(x => top.includes(x)) || (year && !top.includes(year)) || !/фильм|сериал|film|series/i.test(top)) continue;
     const c = rolesFrom(w, ru); if (c.length > 1) return c;
   }

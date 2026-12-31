@@ -132,7 +132,9 @@ function near(a, b) { // отличие не больше чем в одну б�
 export function findCast(title, lines, found = null) {
   const ru = lines.filter(l => /[а-яё]/i.test(l.text)).length > lines.length / 2, said = new Map();
   for (const l of lines) for (const m of l.text.matchAll(/[\p{Lu}][\p{Ll}]+/gu)) said.set(fold(m[0]), (said.get(fold(m[0])) || 0) + 1);
-  const roles = castFor(title, ru) || found || castByTalk(said, ru);
+  // Роли из сети принимаем, только если хотя бы двоих из них в фильме зовут по имени.
+  const heard = r => r.alias.some(a => (said.get(fold(a)) || 0) >= 2), sure = found && found.filter(heard).length >= 2 ? found : null;
+  const roles = castFor(title, ru) || sure || castByTalk(said, ru);
   if (roles) return { known: true, roles, names: roles.map(r => r.name) };
   const roles2 = [...title.replace(/[._]+/g, ' ').matchAll(/[\p{Lu}][\p{Ll}]+/gu)].map(m => m[0]).filter(isName).map(w => ({ name: w, alias: [w] }));
   return { known: false, roles: roles2, names: roles2.map(r => r.name) };
@@ -145,7 +147,9 @@ export function findCast(title, lines, found = null) {
  */
 export function guessNames(lines, who, title = '', found = null) {
   const cast = findCast(title, lines, found), known = new Map();
-  for (const c of cast.roles) for (const a of c.alias) for (const w of [a, ...a.split(' ')]) if (w.length > 2 && !known.has(fold(w)) && !new RegExp(`^(${TITLES})$`, 'iu').test(w)) known.set(fold(w), c.name);
+  // «Сухой Глаз»: слова, которые в фильме звучат и как обычные, по отдельности именем не считаем.
+  const lower = new Set(); for (const l of lines) for (const m of l.text.matchAll(/(?<![\p{L}])[\p{Ll}]{3,}/gu)) lower.add(fold(m[0]));
+  for (const c of cast.roles) for (const a of c.alias) for (const w of [a, ...a.split(' ')]) if (w.length > 2 && (isName(w) || !lower.has(fold(w))) && !known.has(fold(w)) && !new RegExp(`^(${TITLES})$`, 'iu').test(w)) known.set(fold(w), c.name);
   // Точное совпадение или одна ослышка в длинном имени: «Тайлир» → «Тайлер Дёрден».
   const role = w => { const f = fold(w); if (known.has(f)) return known.get(f); if (f.length < 5 || isName(f)) return null; for (const [a, n] of known) if (a.length > 4 && near(a, f)) return n; return null; };
   const inCast = n => cast.names.includes(n) ? n : role(n.split(' ').pop());
