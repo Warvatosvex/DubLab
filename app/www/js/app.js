@@ -1,5 +1,5 @@
 import * as P from './platform.js';
-import { h, $, fmt, plural, debounce, uid, clamp, PALETTE, encodeWav } from './util.js';
+import { h, $, fmt, plural, debounce, uid, clamp, diskText, PALETTE, encodeWav } from './util.js';
 import { Peaks, computePeaks, splitByPauses } from './peaks.js';
 import * as M from './model.js';
 import { Engine } from './engine.js';
@@ -34,7 +34,7 @@ const save = debounce(() => p && M.saveProject(p).catch(() => {}), 250); // об
 let saved = 'saved', savedAt = Date.now(), retry = 0;
 M.onSave((id, st, e) => {
   if (p?.id !== id) return;
-  if (st === 'error') { console.error(e); if (saved !== 'error') toast('Проект не сохранился: ' + e.message); clearTimeout(retry); retry = setTimeout(() => p?.id === id && M.saveProject(p).catch(() => {}), 5000); }
+  if (st === 'error') { console.error(e); if (saved !== 'error') toast('Проект не сохранился: ' + diskText(e)); clearTimeout(retry); retry = setTimeout(() => p?.id === id && M.saveProject(p).catch(() => {}), 5000); }
   if (st === 'saved') savedAt = Date.now();
   saved = st; showSaved();
 });
@@ -441,7 +441,7 @@ async function putTake(s, take) {
   if (p.room) take.by = me(p);
   s.take = take; s.dub = true;
   // Старый дубль удаляем только после того, как проект с новым дублем лёг на диск.
-  try { await M.saveProject(q); } catch (e) { s.take = old; s.dub = dub; await P.remove(take.path).catch(() => {}); throw new RecError('disk', `Проект не сохранился: ${e.message}`); }
+  try { await M.saveProject(q); } catch (e) { s.take = old; s.dub = dub; await P.remove(take.path).catch(() => {}); throw new RecError('disk', `Проект не сохранился: ${diskText(e)}.`); }
   timeline.takePeaks.delete(s.id); if (p === q) touched();
   if (old) { engine.forget(old.path); dropFile(old.path); }
 }

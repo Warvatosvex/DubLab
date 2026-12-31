@@ -23,6 +23,9 @@ export function fmt(t, frac = false) {
   return (hh ? `${hh}:${String(m).padStart(2, '0')}` : m) + ':' + s + (frac ? '.' + Math.floor((t * 10) % 10) : '');
 }
 
+/** Ошибка диска понятными словами */
+export const diskText = e => /ENOSPC|No space|Quota/i.test(`${e?.name} ${e?.message}`) ? 'на устройстве закончилось место' : e?.message || String(e);
+
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 export function debounce(fn, ms) {

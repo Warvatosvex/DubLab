@@ -4,7 +4,7 @@
 // Поэтому обрыв связи ничего не ломает: после него докачивается только то, чего не хватает.
 import * as P from './platform.js';
 import * as M from './model.js';
-import { uid, debounce } from './util.js';
+import { uid, debounce, diskText } from './util.js';
 import { computePeaks, RATE } from './peaks.js';
 import { Link, newCode, newKeys } from './link.js';
 import { newDraft, pick, pass, ownerOf, other, freeRoles } from './draft.js';
@@ -118,7 +118,7 @@ export class Coop {
     for (const d of ['send', 'share']) await P.remove(`${M.dir(p.id)}/${d}`).catch(() => {});
     await M.saveProject(p);
   }
-  store = debounce(() => { if (this.p) M.saveProject(this.p).catch(e => this.ui.toast('Проект не сохранился: ' + e.message)); }, 400);
+  store = debounce(() => { if (this.p) M.saveProject(this.p).catch(e => this.ui.toast('Проект не сохранился: ' + diskText(e))); }, 400);
 
   // ---------- роли ----------
   act(t, ids) {
