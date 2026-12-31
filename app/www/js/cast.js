@@ -77,18 +77,35 @@ export function cleanTitle(s) {
 }
 
 // ---------- Википедия ----------
-const okName = n => n.length > 2 && n.length < 36 && n.split(/[\s-]+/).length < 5 && /^[\p{Lu}][\p{L}’'. -]+$/u.test(n) && /[аеёиоуыэюяіїєaeiouy]/i.test(n);
-const plain = s => s.replace(/<ref[^>]*\/>|<ref[\s\S]*?<\/ref>|<!--[\s\S]*?-->/g, '').replace(/\{\{(?:nobr|нп\d?|не переведено \d?|s|comment)\|([^|{}]+)[^{}]*\}\}/gi, '$1').replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1').replace(/<[^>]+>/g, ' ').replace(/'{2,}/g, '').replace(/&nbsp;/g, ' ').replace(/[ \t]+/g, ' ');
+const LINK = /^(?:де|фон|ван|дер|ди|да|ля|ла|из|эль|аль|бен|the|of|de|van|von|der|la|di|da|le|el|al)$/, RANK = /^(?:доктор|мистер|миссис|мисс|лейтенант|капитан|сержант|детектив|агент|профессор|полковник|майор|генерал|тётя|дядя|дед|дедушка|бабушка|барон|граф|король|королева|принц|принцесса|мнимый|подставная|вторая|первый|молодой|молодая|юный|юная|dr\.?|mr\.?|mrs\.?|miss|captain|detective|agent|professor|young|old)$/i;
+/** Имя героя из строки «роль»: описания вроде «начальник тюрьмы» именем не считаются. null — это не имя. */
+export function roleName(raw) {
+  const nick = [], names = [];
+  for (let part of raw.replace(/\([^)]*\)/g, ' ').split(/\s*[/;]\s*|,\s|\s(?:a\.k\.a\.|также|он же|она же)\s/).slice(0, 3)) {
+    part = part.replace(/[«"“]([^»"”]+)[»"”]/g, (m, n) => { nick.push(n.trim()); return ' '; }).trim();
+    let w = part.split(/\s+/).filter(Boolean); while (w.length > 1 && RANK.test(w[0]) && !/^\p{Lu}/u.test(w[0])) w.shift();
+    if (w.length === 3 && /(вич|вна|ична)$/.test(w[1])) w = [w[0], w[2]]; // «Надежда Михайловна Лапшина» → «Надежда Лапшина»
+    const n = w.join(' '); if (!w.length || w.length > 4 || n.length < 3 || n.length > 36) { if (!names.length) return null; continue; }
+    if (!w.every(x => LINK.test(x) || /^\p{Lu}[\p{L}’'.-]*$/u.test(x)) || !/[аеёиоуыэюяіїєaeiouy]/i.test(n)) { if (!names.length) return null; continue; }
+    names.push(n);
+  }
+  if (!names.length) return null;
+  const all = [...names, ...nick]; return { name: names[0], alias: [...new Set([...all, ...all.flatMap(n => n.split(' ')).filter(x => x.length > 2 && /^\p{Lu}/u.test(x))])] };
+}
+const plain = s => s.replace(/<ref[^>]*\/>|<ref[\s\S]*?<\/ref>|<!--[\s\S]*?-->/g, '').replace(/\{\{(?:nobr|нп\d?|iw|не переведено \d?|s|comment)\|(?:[^|{}]*\|)??([^|{}]+)[^{}]*\}\}/gi, '$1').replace(/\{\{(?!\s*ВРолях\s*\|)[^{}]*\}\}/gi, '').replace(/\[\[(?:[^\]|]*\|)?([^\]]*)\]\]/g, '$1').replace(/<[^>]+>/g, ' ').replace(/'{2,}/g, '').replace(/&nbsp;/g, ' ').replace(/[ \t]+/g, ' ');
 /** Раздел «В ролях» из текста статьи → имена героев */
 export function rolesFrom(wiki, ru) {
   const at = wiki.search(ru ? /^=+\s*(в\s+(главных\s+)?ролях|актёры|роли|в ролях[^=]*|актёрский состав|персонажи|роли озвучивали)[^=]*=+\s*$/im : /^=+\s*(voice )?cast[^=]*=+\s*$/im), out = [];
   if (at < 0) return out;
   const head = /^=+/.exec(wiki.slice(at))[0].length, body = wiki.slice(at).replace(/^.*\n/, ''), end = body.search(new RegExp(`^={2,${head}}[^=]`, 'm')), text = plain(end < 0 ? body : body.slice(0, end));
-  const add = (n, tell) => { n = n.replace(/\(.*$/, '').replace(/[«»"]/g, '').replace(/^(?:the|в роли|роль)\s+/i, '').split(/[,;/]|\s(?:who|а|an|—|–)\s/)[0].trim(); n = n.charAt(0).toUpperCase() + n.slice(1); if (/^(рассказчик|narrator)/i.test(n)) { n = ru ? 'Рассказчик' : 'Narrator'; tell = true; } if (okName(n) && !out.some(x => x.name === n)) out.push({ name: n, alias: [n, ...n.split(' ').filter(w => w.length > 2 && /^\p{Lu}/u.test(w))], tell: !!tell }); };
-  const t = /\{\{\s*(?:ВРолях|В ролях)\s*\|([\s\S]*?)\}\}/i.exec(text);
-  if (t) { const v = t[1].split('|').map(x => x.replace(/^\s*\d+\s*=/, '').trim()).filter(x => x && !/=/.test(x)); for (let i = 1; i < v.length; i += 2) add(v[i]); }
+  const add = raw => {
+    raw = raw.trim(); if (/^(главный герой[,\s]+)?(рассказчик|(the )?narrator)/i.test(raw)) { const n = ru ? 'Рассказчик' : 'Narrator'; if (!out.some(x => x.tell)) out.push({ name: n, alias: [n], tell: true }); return; }
+    const r = roleName(raw.replace(/^the\s+/i, '')); if (r && !out.some(x => x.name === r.name)) out.push({ ...r, tell: false });
+  };
+  // {{ВРолях|актёр|описание|роль|пояснение}}: строка — герой
+  for (const m of text.matchAll(/\{\{\s*ВРолях\s*\|([^{}]*)\}\}/gi)) { const v = m[1].split('|'); if (v[2]?.trim()) add(v[2]); }
   for (const l of text.split('\n')) {
-    if (/^\s*[*#:]/.test(l)) { const m = ru ? /\s[—–-]\s(.+)$/.exec(l) : /\sas\s(?:an?\s|the\s)?(.+?)(?::|$)/.exec(l); if (m) add(m[1]); }
+    if (/^\s*[*#:]/.test(l)) { const m = ru ? /\s[—–-]\s(.+)$/.exec(l) : /\sas\s(.+?)(?::|$)/.exec(l); if (m) add(m[1]); }
     else if (/^\s*\|/.test(l) && !/^\s*\|[-}]/.test(l)) { const c = l.replace(/^\s*\|/, '').split('||').map(x => x.trim()); if (c.length > 1) add(c[1]); }
   }
   return out.slice(0, 30);
