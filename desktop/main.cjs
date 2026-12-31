@@ -109,10 +109,9 @@ const api = {
     await copy(f, await forWrite(dest), 'pick'); return { name: path.basename(f), size };
   },
   async ffmpeg({ id, args, duration }) {
-    // На телефоне лёгкую копию делает аппаратный кодек, на ПК — x264.
-    const a = args.filter(x => x !== '-y' && x !== '-hide_banner').map(x => x === 'h264_mediacodec' ? 'libx264' : x === 'nv12' ? 'yuv420p' : x);
-    await new Ff(FFMPEG).run(a, duration, p => emit('progress', { id, p })); return {};
+    await new Ff(FFMPEG).run(args.filter(x => x !== '-y' && x !== '-hide_banner'), duration, p => emit('progress', { id, p })); return {};
   },
+  async lightCopy({ id, path: p, out, w, h, bitrate, duration }) { await new Ff(FFMPEG).run(['-i', resolve(p), '-map', '0:v:0', '-an', '-vf', `fps=24:start_time=0,scale=${w}:${h}`, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-b:v', String(bitrate), '-g', '48', await forWrite(out)], duration, x => emit('progress', { id, p: x })); return {}; },
   probe: ({ path: p }) => new Promise((ok, no) => execFile(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', resolve(p)], { maxBuffer: 1 << 24, windowsHide: true }, (e, out) => e ? no(new Error('Файл не похож на видео или повреждён')) : ok({ json: out }))),
   async analyze(a) { job('analysis', a.id, analyze({ dir: resolve(a.dir), video: resolve(a.video), duration: a.duration, lang: a.lang, models: MODELS, ffmpeg: FFMPEG })); return {}; },
   async exportStart(a) { job('export', a.id, build(a)); return {}; },

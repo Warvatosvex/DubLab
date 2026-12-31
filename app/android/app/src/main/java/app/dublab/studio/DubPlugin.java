@@ -125,16 +125,6 @@ public class DubPlugin extends Plugin {
         });
     }
 
-    /** Адрес фильма тяжелее 2 ГБ для плеера. Без url в ответе — хватит обычного адреса. */
-    @PluginMethod
-    public void bigUrl(PluginCall call) {
-        async(call, () -> {
-            JSObject r = new JSObject();
-            if (resolve(call.getString("path")).length() > BigFiles.LIMIT) r.put("url", BigFiles.url(root(), call.getString("path")));
-            call.resolve(r);
-        });
-    }
-
     /** Все файлы папки с размерами, пути от корня */
     @PluginMethod
     public void list(PluginCall call) {
@@ -475,6 +465,18 @@ public class DubPlugin extends Plugin {
             if (!ReturnCode.isSuccess(s.getReturnCode())) throw new IOException("Файл не похож на видео или повреждён");
             JSObject r = new JSObject();
             r.put("json", s.getOutput());
+            call.resolve(r);
+        });
+    }
+
+    /** Маленькая картинка без звука: { path, out, w, h, bitrate, duration, id } */
+    @PluginMethod
+    public void lightCopy(PluginCall call) {
+        async(call, () -> {
+            String id = call.getString("id", "copy");
+            int n = LightCopy.make(getContext(), resolve(call.getString("path")), resolveForWrite(call.getString("out")), call.getInt("w"), call.getInt("h"), call.getInt("bitrate", 180000), call.getDouble("duration", 0.0), p -> progress(id, p));
+            JSObject r = new JSObject();
+            r.put("frames", n);
             call.resolve(r);
         });
     }

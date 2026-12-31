@@ -119,7 +119,7 @@ app/
     java/…/WorkService.java     фоновая работа и уведомление
     java/…/Exporter.java        экспорт в галерею
     java/…/FileClient.java      отдача файлов тяжелее 2 ГБ
-    java/…/BigFiles.java        плеер для фильмов тяжелее 2 ГБ
+    java/…/LightCopy.java       уменьшенная картинка для друга
     java/…/Separator.java, cpp/ мост к Spleeter
     java/…/DubPlugin.java       FFmpeg, файлы, галерея
 ```

@@ -130,9 +130,6 @@ public class DeviceTest {
             js(a, "window.__r = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { const d = r.body.getReader(), x = await d.read(); d.cancel(); window.__r = r.status + ' ' + new TextDecoder().decode(x.value.slice(0, 8)) + ' ' + r.headers.get('content-range'); }).catch(e => { window.__r = String(e); })");
             until(a, "ответ", "window.__r", 60);
             say("ranges: " + probe(a, f, 100) + " | " + probe(a, f, 1_500_000_000L) + " | " + probe(a, f, 2_200_000_000L) + " | small " + probe(a, sample("small.mp4"), 1000));
-            say("webview beyond 2 GB: " + js(a, "window.__r"));
-            js(a, "window.__r = null; fetch('" + BigFiles.url(ctx.getFilesDir(), "huge.mp4") + "', {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { window.__r = r.status + ' ' + new TextDecoder().decode(await r.arrayBuffer()) + ' ' + r.headers.get('content-length') + ' /3000000000'; }).catch(e => { window.__r = String(e); })");
-            until(a, "ответ локального адреса", "window.__r", 30);
             String r = js(a, "window.__r");
             say("huge: " + r);
             assertTrue(r, r.contains("206 КОЗА") && r.contains("/3000000000"));
@@ -169,9 +166,11 @@ public class DeviceTest {
         }
         try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
             until(a, "страница", "window.dublabImport", 60);
-            js(a, "window.__v = null; { const v = document.createElement('video'); v.muted = true; v.onerror = () => { window.__v = 'error ' + v.error.message; }; v.onloadedmetadata = () => { v.currentTime = 60; }; v.onseeked = () => { window.__v = 'ok ' + v.currentTime + ' of ' + v.duration + ' ready ' + v.readyState; }; v.src = '" + BigFiles.url(ctx.getFilesDir(), "big/big.mp4") + "'; }");
+            js(a, "window.__v = null; { const v = document.createElement('video'); v.muted = true; v.onerror = () => { window.__v = 'error ' + v.error.message; }; v.onloadedmetadata = () => { v.currentTime = 60; }; v.onseeked = () => { window.__v = 'ok ' + v.currentTime + ' of ' + v.duration + ' ready ' + v.readyState; }; v.src = Capacitor.convertFileSrc('" + big.getPath() + "'); }");
             until(a, "перемотка", "window.__v", 60);
-            say("player beyond 2 GB: " + js(a, "window.__v"));
+            String v = js(a, "window.__v");
+            say("player beyond 2 GB: " + v);
+            assertTrue(v, v.contains("ok 60"));
         } finally {
             Exporter.wipe(dir);
         }
@@ -301,6 +300,14 @@ public class DeviceTest {
             until(a, "звук и картинка для друга готовы", "G.hello.files.sound?.size && (G.hello.files.picture?.size || G.hello.files.picture?.error)", 120);
             say("friend copy: " + js(a, "JSON.stringify(G.hello.files)"));
             assertEquals("аппаратный кодек сделал лёгкую копию", "true", js(a, "!!G.hello.files.picture.size"));
+            // Картинка настоящая: плеер показывает кадр из середины, и он не чёрный.
+            File pic = null;
+            for (File x : new File(dir, "share").listFiles()) if (x.getName().startsWith("picture")) pic = x;
+            js(a, "window.__v = null; { const v = document.createElement('video'); v.muted = true; v.onerror = () => { window.__v = 'error ' + v.error.message; }; v.onloadedmetadata = () => { v.currentTime = 40; }; v.onseeked = () => { const c = document.createElement('canvas'); c.width = 32; c.height = 18; const g = c.getContext('2d'); g.drawImage(v, 0, 0, 32, 18); let s = 0; for (const x of g.getImageData(0, 0, 32, 18).data) s += x; window.__v = v.videoWidth + 'x' + v.videoHeight + ' ' + v.duration.toFixed(1) + ' s, light ' + Math.round(s / (32 * 18 * 4)); }; v.src = Capacitor.convertFileSrc('" + pic.getPath() + "'); }");
+            until(a, "кадр лёгкой копии", "window.__v", 60);
+            String shown = js(a, "window.__v");
+            say("friend picture: " + pic.length() + " bytes, " + shown);
+            assertTrue(shown, shown.contains("432x240 72") && !shown.contains("light 64"));
             js(a, "G.l.send({ t: 'get', q: 1, k: 'sound', from: 0 })");
             until(a, "кусок звука дошёл", "G.n === 48000 || G.n === G.size", 30);
             int direct = 0;

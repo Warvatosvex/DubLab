@@ -45,7 +45,6 @@ export const abs = p => `${root}/${p}`;
 
 export async function url(p, bust) {
   if (host) return host.files + encodeURI(p) + (bust ? `?v=${bust}` : '');
-  if (isNative && /\.mp4$|\/source$/.test(p) && Dub.bigUrl) { const big = (await Dub.bigUrl({ path: p }))?.url; if (big) return big; }
   if (isNative) return window.Capacitor.convertFileSrc(abs(p)) + (bust ? `?v=${bust}` : '');
   if (!blobUrls.has(p)) {
     const b = await idb('readonly', s => s.get(p));
@@ -154,6 +153,8 @@ export function ffmpeg(args, duration, onProgress) {
   const id = 'ff' + (++ffSeq);
   return withProgress(id, onProgress, () => Dub.ffmpeg({ id, duration, args: ['-y', '-hide_banner', ...args] }));
 }
+/** Уменьшенная картинка без звука */
+export function lightCopy(path, out, w, h, duration, onProgress) { const id = 'lc' + (++ffSeq); return withProgress(id, onProgress, () => Dub.lightCopy({ id, path, out, w, h, bitrate: 180000, duration })); }
 export async function move(from, to) {
   if (isNative) return Dub.move({ from, to });
   await putBlob(to, await blobOf(from)); await remove(from);

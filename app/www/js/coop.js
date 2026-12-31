@@ -338,7 +338,11 @@ export class Coop {
         if (await P.freeSpace() < picSize(p) * 2.2 + 1e8) throw new Error('мало места на телефоне');
         const v = (await P.probe(p.video)).streams.find(s => s.codec_type === 'video'), turn = Math.abs(v.side_data_list?.find(x => x.rotation != null)?.rotation || 0) % 180 === 90, ar = turn ? v.height / v.width : v.width / v.height;
         const n = x => Math.max(16, Math.round(x / 16) * 16), [w, hh] = ar >= 1 ? [n(240 * ar), 240] : [240, n(240 / ar)];
-        await P.ffmpeg(['-i', P.abs(p.video), '-map', '0:v:0', ...(p.hasAudio ? ['-map', '0:a:0', ...sound] : []), '-vf', `scale=${w}:${hh}`, '-c:v', 'h264_mediacodec', '-pix_fmt', 'nv12', '-b:v', '180k', '-g', '48', '-movflags', '+faststart', '-f', 'mp4', P.abs(out + '.part')], p.duration, step);
+const pic = out + '.pic.mp4'; await P.lightCopy(p.video, pic, w, hh, p.duration, x => step(x * 0.97));
+        // Звук уже готов: он уходит другу первым.
+        const snd = p.hasAudio && await P.exists(this.sharePath('sound')) ? ['-i', P.abs(this.sharePath('sound'))] : p.hasAudio ? ['-i', P.abs(p.video)] : [];
+        await P.ffmpeg(['-i', P.abs(pic), ...snd, '-map', '0:v:0', ...(p.hasAudio ? ['-map', '1:a:0'] : []), '-c:v', 'copy', ...(p.hasAudio ? /sound-/.test(snd[1]) ? ['-c:a', 'copy'] : sound : []), '-movflags', '+faststart', '-f', 'mp4', P.abs(out + '.part')], 0);
+        await P.remove(pic);
       }
       await P.move(out + '.part', out); await P.remove(out + '.lock'); set({ size: await P.size(out) });
     } catch (e) { console.warn('Копия для друга не вышла', k, e); set({ error: 1 }); if (onProgress) throw e; }
