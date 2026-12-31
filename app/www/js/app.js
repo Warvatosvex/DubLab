@@ -45,7 +45,7 @@ M.onSave((id, st, e) => {
 });
 const doneOf = q => { let a = 0, b = 0; for (const s of q.segs) if (s.dub) { b++; if (s.take) a++; } return [a, b]; };
 function showSaved() {
-  if (!p) return; const [a, b] = doneOf(p), t = `Озвучено ${a} / ${b} ${plural(b, 'реплика', 'реплики', 'реплик').split(' ')[1]} • ${{ saved: C.user() && sync.state === 'ok' && !p.room ? 'В облаке' : 'Сохранено', saving: 'Сохраняю…', error: 'Не сохранено' }[saved]}`, el = $('#saved');
+  if (!p) return; const [a, b] = doneOf(p), t = `Озвучено ${a} / ${b}${b < 1000 ? ' ' + plural(b, 'реплика', 'реплики', 'реплик').split(' ')[1] : ''} • ${{ saved: C.user() && sync.state === 'ok' && !p.room ? 'В облаке' : 'Сохранено', saving: 'Сохраняю…', error: 'Не сохранено' }[saved]}`, el = $('#saved');
   if (el.textContent !== t) el.textContent = t; el.classList.toggle('bad', saved === 'error');
 }
 async function saveSheet() {
