@@ -44,7 +44,7 @@ export function buildMixdown(p, io, hasAudio = true) {
     const inputs = [], f = [], mix = []; let k = 0;
     if (p.stems) {
       inputs.push(...seek(io.bg), ...seek(io.vocals));
-      f.push(`[0:a]${source},volume=${n(bgGain(p))}[bg]`, `[1:a]${source},${gate(0, 1)}[vo]`); mix.push('[bg]', '[vo]'); k = 2;
+      f.push(`[0:a]${source},${gate(bgGain(p) * (p.mix.under ?? 1), bgGain(p))}[bg]`, `[1:a]${source},${gate(0, 1)}[vo]`); mix.push('[bg]', '[vo]'); k = 2;
     } else if (hasAudio) {
       inputs.push(...seek(io.video)); f.push(`[0:a:0]${source},${gate(p.mix.duck, 1)}[orig]`); mix.push('[orig]'); k = 1;
     }

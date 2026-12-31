@@ -5,7 +5,7 @@ import { RecError } from './recorder.js';
 import { Draft, checkSpace, saveTake, silence, trimmed } from './takes.js';
 import * as P from './platform.js';
 
-const LEAD = 2, TAIL = 1.5, PAD = 0.3;
+const LEAD = 2, TAIL = 1.5, PAD = 0.3, HOLD = 0.3, QUIET = 1.3, LONG = 8;
 const I = {
   close: 'M6 6l12 12M18 6L6 18', prev: 'M14.5 6l-6 6 6 6', next: 'M9.5 6l6 6-6 6',
   play: 'M8 5.5v13l11-6.5z', pause: 'M9 6v12M15 6v12', stop: 'M8 8h8v8H8z',
@@ -79,7 +79,7 @@ export class Booth {
     if (this.hear) { const same = this.hear === mode; this.e.pause(); if (same) return; }
     this.hear = mode; this.buttons(); this.e.setMode(mode);
     this.e.seek(Math.max(0, s.t0 - PAD));
-    this.e.play((mode === 'dub' ? Math.max(s.t1, s.t0 + s.take.offset + s.take.dur) : s.t1) + 0.15, () => { this.hear = null; if (!this.el.hidden) this.buttons(); });
+    this.e.play((mode === 'dub' ? Math.max(s.t1, s.t0 + s.take.offset + s.take.dur) : s.t1) + 0.15, () => { this.hear = null; if (this.el.hidden) return; this.buttons(); if (this.seg === s && this.state !== 'lead') setTimeout(() => { if (this.seg === s && !this.e.playing && !this.el.hidden) this.e.seek(s.t0 + 0.05); }, 50); }); // остаёмся на этой же реплике
   }
 
   async run() {
@@ -108,16 +108,23 @@ export class Booth {
     if (this.state === 'lead') {
       const left = s.t0 - t;
       if (left > 0.12) { if (left < LEAD) this.say(`Начало через ${Math.ceil(left)}`); }
-      else if (this.e.playing) { this.t0 = this.e.v.currentTime; this.leadAt = 0; const d = this.draft = new Draft(this.getProject(), s, this.r.ctx.sampleRate, this.t0 - s.t0 - (this.settings.latency || 0) / 1000); this.r.start(x => d.add(x)); this.state = 'rec'; this.say('Говорите', true); }
+      else if (this.e.playing) { this.t0 = this.e.v.currentTime; this.leadAt = 0; const d = this.draft = new Draft(this.getProject(), s, this.r.ctx.sampleRate, this.t0 - s.t0 - (this.settings.latency || 0) / 1000); this.r.start(x => d.add(x)); this.state = 'rec'; this.held = 0; this.say('Говорите', true); this.onTry?.(s); }
     } else if (this.state === 'rec') {
-      if (t > s.t1) this.say('Договаривайте', true);
-      if (t > s.t1 + TAIL || !this.e.playing) this.finish();
+      // Реплика кончилась: картинка замирает и дальше не идёт, а запись ждёт, пока вы договорите.
+      if (!this.held && (t > s.t1 + HOLD || !this.e.playing)) { this.held = performance.now(); this.e.pause(); }
+      if (t > s.t1) this.say('Договаривайте. «Стоп» — закончить', true);
+      if (this.held) {
+        const b = this.r.bars, dt = 1024 / this.r.ctx.sampleRate; let max = 0, i = b.length; for (const v of b) if (v > max) max = v;
+        const gate = Math.max(0.02, max * 0.12); while (i > 0 && b[i - 1] < gate) i--;
+        const gone = (performance.now() - this.held) / 1000;
+        if (gone > LONG || (gone > QUIET && (b.length - i) * dt > QUIET)) this.finish();
+      }
     }
     this.draw(t);
   }
   /** Две дорожки одна под другой в общем масштабе: сразу видно, попали ли вы в реплику. */
   draw(t) {
-    const p = this.getProject(), s = this.seg, from = s.t0 - PAD, len = s.t1 - s.t0 + PAD + TAIL, col = charOf(p, s).color;
+    const p = this.getProject(), s = this.seg, from = s.t0 - PAD, end = Math.max(s.t1 + TAIL, this.state === 'rec' ? this.t0 + (this.r?.bars.length || 0) * 1024 / (this.r?.ctx.sampleRate || 48000) + 0.3 : s.take ? s.t0 + s.take.offset + Math.min(s.take.dur, 30) : 0), len = end - from, col = charOf(p, s).color;
     const take = this.state !== 'rec' && this.state !== 'lead' && s.take, bars = this.r?.bars || [], dt = this.r ? 1024 / this.r.ctx.sampleRate : 1;
     const speech = this.speech(), mine = take && this.takePeaks(s);
     const rows = [['#bw0', col, u => speech ? speech.max(Math.max(0, u), Math.max(0, u) + len / 110) : 0],

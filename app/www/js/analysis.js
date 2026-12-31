@@ -3,8 +3,9 @@ import * as P from './platform.js';
 import { addCharacter, dir, NONAME } from './model.js';
 import { uid } from './util.js';
 import { identify } from './voices.js';
+import { castFor, lookup } from './cast.js';
 
-export const VERSION = 4; // правила имён; проекты со старыми правилами пересчитываются при открытии
+export const VERSION = 5; // правила имён; проекты со старыми правилами пересчитываются при открытии
 
 const text = b => new TextDecoder().decode(b);
 /** Состояние разбора: { done, progress, … } или null */
@@ -19,11 +20,20 @@ export async function readAnalysis(id) {
   if (b) for (const l of text(b).split('\n')) if (l) try { st.lines.push(JSON.parse(l)); } catch { /* недописанный хвост */ }
   return st;
 }
-const think = (lines, title) => new Promise((ok, no) => {
+/** Роли из Википедии: отправляется только название фильма. Нет сети или не нашлось — работаем со словарём. */
+export let useWiki = true; export const setWiki = v => { useWiki = v; };
+async function roles(p, lines) {
+  const ru = lines.filter(l => /[а-яё]/i.test(l.text)).length > lines.length / 2;
+  if (castFor(p.name, ru) || !useWiki) return null;
+  if (p.an.roles) return p.an.roles;
+  const stop = new AbortController(), t = setTimeout(() => stop.abort(), 8000);
+  try { return p.an.roles = await lookup(p.name, ru, stop.signal); } catch { return null; } finally { clearTimeout(t); }
+}
+const think = (lines, title, found) => new Promise((ok, no) => {
   const w = new Worker(new URL('./voices-worker.js', import.meta.url), { type: 'module' });
   w.onmessage = e => { ok(e.data); w.terminate(); }; w.onerror = e => { no(e); w.terminate(); };
-  w.postMessage({ lines, title });
-}).catch(() => identify(lines, title));
+  w.postMessage({ lines, title, found });
+}).catch(() => identify(lines, title, found));
 
 /** Добавить реплики, которых ещё нет в проекте, и раздать их героям */
 export async function applyAnalysis(p, st) {
@@ -39,18 +49,20 @@ export async function applyAnalysis(p, st) {
 }
 
 async function assign(p, raw) {
-  const r = await think(raw, p.name), who = r.who, names = new Map(r.names);
+  const r = await think(raw, p.name, await roles(p, raw)), who = r.who, names = new Map(r.names), nth = new Map(); // неуверенность — это «Голос 1», «Голос 2»
+  for (const k of r.rank) if (!names.has(k)) nth.set(k, `Голос ${nth.size + 1}`);
   p.an.cast = r.cast;
   // Героев, которых создала программа, собираем заново; ваши остаются.
   const kept = new Set(p.segs.filter(s => s.who || s.n == null).map(s => s.ch));
   p.characters = p.characters.filter(c => kept.has(c.id));
-  for (const c of p.characters) c.auto = false;
+  for (const c of p.characters) c.auto = false; // после ручного имени номера голосов начинаем со свободных
+  { const taken = new Set(p.characters.map(c => c.name)); let k = 1; for (const [v] of nth) { while (taken.has(`Голос ${k}`)) k++; nth.set(v, `Голос ${k++}`); } }
   for (const s of [...p.segs].sort((a, b) => a.n - b.n)) {
     if (s.n == null) continue;
     s.v = who[s.n];
     if (s.who) continue;
-    const name = names.get(s.v), c = addCharacter(p, name || NONAME, name ? 'по обращениям в диалоге' : '');
-    if (name && c.auto == null) c.auto = true;
+    const name = names.get(s.v), c = addCharacter(p, name || nth.get(s.v) || NONAME, name ? 'по обращениям в диалоге и списку ролей' : '');
+    if (name && c.auto == null) c.auto = true; if (!name && c.name !== NONAME) c.voice = true;
     s.ch = c.id;
   }
 }

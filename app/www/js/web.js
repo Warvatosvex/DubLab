@@ -20,6 +20,13 @@ export async function peaks(src, out, duration, onProgress) {
   await P.write(out, pk); return true;
 }
 
+/** WAV → AAC в MP4: в облаке запись занимает вчетверо меньше */
+export async function toAac(wav) {
+  if (!(await canEncodeAudio('aac'))) registerAacEncoder();
+  const b = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(wav), out = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() }), src = new AudioBufferSource({ codec: 'aac', bitrate: 160000 });
+  out.addAudioTrack(src); await out.start(); await src.add(b); await out.finalize(); return new Uint8Array(out.target.buffer);
+}
+
 /** Куда сохранить: сразу в выбранный файл, а где браузер не умеет — через память. null — человек передумал. */
 export async function target(name) {
   if (window.showSaveFilePicker) try {
@@ -58,7 +65,8 @@ export async function exportMp4(p, to, onProgress, signal) {
       for (const [sink, kind] of src) {
         const x = sink && await slice(sink, a, b); if (!x) continue;
         const g = mix.createGain(), low = kind === 'voice' ? 0 : p.mix.duck; g.gain.value = kind === 'bg' ? bgGain(p) : 1;
-        if (kind !== 'bg') for (const [m, n] of mutes) if (n > a && m < b) { g.gain.setValueAtTime(low, Math.max(0, m - a)); g.gain.setValueAtTime(1, Math.max(0, n - a)); }
+        const in1 = kind === 'bg' ? bgGain(p) * (p.mix.under ?? 1) : low, out1 = g.gain.value;
+        for (const [m, n] of mutes) if (n > a && m < b) { g.gain.setValueAtTime(in1, Math.max(0, m - a)); g.gain.setValueAtTime(out1, Math.max(0, n - a)); }
         play(x.buffer, x.t0, g);
       }
       const mine = all.filter(c => c.start < b && c.start + c.dur > a);

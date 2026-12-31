@@ -61,10 +61,10 @@ export class Engine {
   levels() {
     if (!this.p) return;
     if (this.silent) { this.v.muted = true; this.bg.volume = this.voc.volume = 0; return; }
-    const dub = this.mode === 'dub', split = dub && this.stems, cut = dub && this.isMuted(this.t);
+    const dub = this.mode === 'dub', split = dub && this.stems, cut = dub && (this.isMuted(this.t) || this.isMuted(this.t + 0.09)); // чуть заранее: плеер отстаёт от команды
     this.v.muted = split;
     this.v.volume = cut && !split ? this.p.mix.duck : 1;
-    this.bg.volume = Math.min(1, bgGain(this.p)); this.voc.volume = cut ? 0 : 1;
+    this.bg.volume = Math.min(1, bgGain(this.p) * (cut ? this.p.mix.under ?? 1 : 1)); this.voc.volume = cut ? 0 : 1;
   }
   sync(force) {
     const run = this.playing && !this.silent && this.mode === 'dub' && this.stems && !this.v.seeking;

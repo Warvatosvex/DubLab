@@ -8,6 +8,7 @@ import { uid, debounce, diskText } from './util.js';
 import { computePeaks, RATE } from './peaks.js';
 import { Link, newCode, newKeys } from './link.js';
 import { newDraft, pick, pass, ownerOf, other, freeRoles } from './draft.js';
+import { tidOf } from './marks.js';
 import { writeZip, listZip, unzip } from './zip.js';
 
 const CHUNK = 48000, RELAY_MAX = 8e6;        // через релей идут только лёгкие файлы
@@ -17,7 +18,6 @@ export const picSize = p => p.duration * PIC_RATE;
 const json = x => new TextEncoder().encode(JSON.stringify(x)), parse = b => JSON.parse(new TextDecoder().decode(b));
 const through = async (b, s) => new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(s)).arrayBuffer());
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-export const tidOf = t => t.tid || t.path.split('/').pop().replace(/\.\w+$/, '');
 
 // ---------- правила, общие для экрана и обмена ----------
 export const me = p => p.room.role;
@@ -54,6 +54,19 @@ function applyInfo(p, i) {
   });
 }
 const setDub = p => { for (const s of p.segs) s.dub = !!owner(p, s); };
+
+const jobs = new Map();
+/** Запись в лёгком виде: AAC 160 кбит/с, около 20 КБ на секунду. Возвращает путь. */
+export async function lightTake(p, src) {
+  if (/\.m4a$/.test(src.path)) return src.path; // уже сжата: пришла от друга или с другого устройства
+  const out = `${M.dir(p.id)}/send/${tidOf(src)}.m4a`;
+  if (!jobs.has(out)) jobs.set(out, (async () => {
+    if (await P.exists(out)) return;
+    await P.write(out + '.lock', ''); // создаёт папку: FFmpeg сам этого не делает
+    await P.ffmpeg(['-i', P.abs(src.path), '-vn', '-c:a', 'aac', '-b:a', '160k', '-f', 'mp4', P.abs(out + '.part')], src.dur); await P.move(out + '.part', out); await P.remove(out + '.lock');
+  })().finally(() => jobs.delete(out)));
+  await jobs.get(out); return out;
+}
 
 export class Coop {
   /** ui: { settings, toast, changed(p), line(s), refresh(), draw(), opened(p), scene(p), dropFile, forget, decode(buf), busyLine() } */
@@ -301,17 +314,10 @@ export class Coop {
   }
   async peaksPath() { const d = M.dir(this.p.id); for (const k of this.p.stems ? ['vocals', 'mix'] : ['mix']) if (await P.exists(`${d}/peaks-${k}.bin`)) return `${d}/peaks-${k}.bin`; return null; }
   sharePath(k) { return `${M.dir(this.p.id)}/share/${k}-${this.r.tag}.${k === 'sound' ? 'm4a' : 'mp4'}`; }
-  /** Моя запись в лёгком виде: AAC 160 кбит/с, около 20 КБ на секунду */
   async packed(tid) {
     const p = this.p, src = p.segs.find(s => s.take && takeBy(s) === me(p) && tidOf(s.take) === tid)?.take || p.sfx.find(x => (x.by || 'host') === me(p) && tidOf(x) === tid);
     if (!src) return null; if (!P.isNative) return src.path;
-    const out = `${M.dir(p.id)}/send/${tid}.m4a`; this.jobs ??= new Map();
-    if (!this.jobs.has(out)) this.jobs.set(out, (async () => {
-      if (await P.exists(out)) return;
-      await P.write(out + '.lock', ''); // создаёт папку: FFmpeg сам этого не делает
-      await P.ffmpeg(['-i', P.abs(src.path), '-vn', '-c:a', 'aac', '-b:a', '160k', '-f', 'mp4', P.abs(out + '.part')], src.dur); await P.move(out + '.part', out); await P.remove(out + '.lock');
-    })().finally(() => this.jobs.delete(out)));
-    await this.jobs.get(out); return out;
+    return lightTake(p, src);
   }
   /** Лёгкая копия сцены для друга: сначала звук, потом картинка */
   async prepare(wantPic) {

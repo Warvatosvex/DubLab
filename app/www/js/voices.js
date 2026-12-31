@@ -4,6 +4,8 @@
 //    не тот, кто это сказал, а скорее тот, кто ответил следующим.
 //    Одного случайного обращения мало: без уверенности голос остаётся без имени.
 
+import { castFor, castByTalk, isName, fold } from './cast.js';
+
 /** base64 int8 → нормированный вектор */
 export function unpack(b64) {
   if (!b64) return null;
@@ -80,22 +82,25 @@ export function voices(lines, join = 0.42) {
 const SAME = 0.6;
 
 /** Всё сразу: raw — строки разбора {t0,t1,text,e}. → { who, names: [[голос, имя]], cast } */
-export function identify(raw, title) {
+export function identify(raw, title, found) {
   const lines = raw.map(l => ({ ...l, v: unpack(l.e) })), who = voices(lines);
-  return { who, names: [...guessNames(lines, who, title)], cast: findCast(title, lines).names };
+  return { who, names: [...guessNames(lines, who, title, found)], cast: findCast(title, lines, found).names, rank: rankVoices(lines, who) };
+}
+
+/** Голоса по времени речи: у кого её мало, тот эпизодический и отдельного номера не получает */
+export function rankVoices(lines, who) {
+  const t = new Map(), n = new Map(); lines.forEach((l, i) => { if (who[i] >= 0) { t.set(who[i], (t.get(who[i]) || 0) + l.t1 - l.t0); n.set(who[i], (n.get(who[i]) || 0) + 1); } });
+  const least = Math.max(4, Math.min(20, lines.length * 0.006));
+  return [...t].filter(([k, s]) => s >= least && n.get(k) > 1).sort((a, b) => b[1] - a[1]).slice(0, 15).map(x => x[0]);
 }
 
 const TITLES = 'дед|дедушка|баба|бабушка|дядя|тётя|тетя|мистер|миссис|мисс|доктор|капитан|профессор|господин|госпожа|сержант|агент|король|принц|принцесса|пан|пані|дід|дядько|тітка|mr|mrs|miss|dr|doctor|captain|professor|uncle|aunt|grandpa|grandma|king|princess|agent';
-const COMMON = new Set(('алекс александр алексей алёна алена алина алиса алла анатолий андрей анна аня антон аня арина аркадий артём артем артур богдан борис боря вадим валентин валера валерий валя ваня варя василий вася вера вероника виктор виктория вика виталий витя влад владимир вова володя галина галя геннадий гена георгий глеб григорий гриша даниил данил даня дарья даша денис дима дмитрий евгений ева егор екатерина елена жанна женя зина зоя иван игорь илья инна ира ирина карина катя кира кирилл коля константин костя ксения ксюша лара лариса лев леонид лёша леша лена лёня леня лида лиза лина люба людмила люда люся макар максим макс маргарита марина мария марк маша миша михаил надя наташа наталья настя никита николай нина оксана олег оля ольга павел паша петя пётр петр полина рома роман руслан рита саша света светлана семён семен сергей серёжа сережа слава соня софия стас степан стёпа степа таня татьяна тимофей тимур тоня толя ульяна фёдор федор федя филипп эдик элла юлия юля юра юрий яна ярослав яша '
-  + 'адам бен билл боб гарри джейк джек джейн джесси джим джо джон джордж джулия дэвид дейв кейт кевин клэр крис лили лиза люк майк майкл мэри морти ник оливер питер рик роб саймон саммер сара стив том томми фред фрэнк чарли шон эмма энди '
-  + 'adam alex alice amy andy anna ben beth bill bob charlie chris claire dave david emily emma frank fred george harry jack jake jane jerry jesse jim joe john julia kate kevin leo lily lisa lucy luke mark mary max michael mike morty nick oliver paul peter rick rob sam sarah simon steve summer tom tommy '
-  + 'андрій богдана василь ганна іван ірина катерина леся микола назар наталя оксана олена олексій остап петро сашко тарас юлія юрій').split(' '));
 const STOP = new Set('да нет ну вот так эй ой ах ох ого слушай слушайте подожди подождите погоди стой стойте смотри смотрите простите прости извини извините пожалуйста спасибо привет здравствуйте конечно ладно хорошо отлично кстати конечно может наверное правда боже господи чёрт черт блин ребята друзья дорогой дорогая милый милая брат сынок мам мама пап папа дети парни девочки знаешь понимаешь видишь видите короче значит итак вообще кажется например впрочем поймал поймала yes no well hey oh ok okay look listen wait please sorry thanks hello hi god man guys dad mom son dude right anyway so and but now then'.split(' '));
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const W = "[А-ЯЁІЇЄҐA-Z][а-яёіїєґa-z’'-]+";
 
 /** Имена-обращения и самопредставления в одной реплике */
-function mentions(text, proper) {
+function mentions(text, role) {
   const out = { call: [], self: [], about: [] };
   const re = new RegExp(`(^|[.!?…,]\\s*|\\s)(?:(${TITLES})\\s+)?(${W})(?=\\s*([,.!?…]|$)|\\s)`, 'giu');
   const taken = new Set();
@@ -105,7 +110,7 @@ function mentions(text, proper) {
     const word = m[3], low = word.toLowerCase(), before = text.slice(0, m.index + m[1].length).trimEnd(), after = text.slice(at + word.length).trimStart();
     const start = !before || /[.!?…]$/.test(before);
     if (STOP.has(low) || low.length < 3 || new RegExp(`^(${TITLES})$`, 'iu').test(low)) continue;
-    if (!(COMMON.has(low) || proper.has(low) || (m[2] && !start))) continue;
+    if (!isName(low) && !role(word)) continue; // незнакомое слово именем не бывает
     if (taken.has(at)) continue; taken.add(at);
     const name = m[2] ? `${cap(m[2].toLowerCase())} ${word}` : word;
     const left = start || /,$/.test(before), right = !after || /^[,.!?…]/.test(after);
@@ -116,21 +121,6 @@ function mentions(text, proper) {
   return out;
 }
 
-// Главные герои известных сериалов: если серия узнана, чужие имена почти не принимаются.
-const SHOWS = [
-  [/рик и морти|rick and morty|rick & morty/i, 'Рик:Rick Морти:Morty Саммер:Summer Бет:Beth Джерри:Jerry'],
-  [/симпсон|simpsons/i, 'Гомер:Homer Мардж:Marge Барт:Bart Лиза:Lisa Мэгги:Maggie Бёрнс:Burns Мо:Moe Нед:Ned Апу:Apu Милхаус:Milhouse'],
-  [/гриффин|family guy/i, 'Питер:Peter Лоис:Lois Мег:Meg Крис:Chris Стьюи:Stewie Брайан:Brian Куагмир:Quagmire Джо:Joe Кливленд:Cleveland'],
-  [/футурама|futurama/i, 'Фрай:Fry Лила:Leela Бендер:Bender Зойдберг:Zoidberg Эми:Amy Гермес:Hermes Профессор:Professor'],
-  [/южный парк|south park/i, 'Картман:Cartman Стэн:Stan Кайл:Kyle Кенни:Kenny Баттерс:Butters Рэнди:Randy'],
-  [/гравити фолз|gravity falls/i, 'Диппер:Dipper Мэйбл:Mabel Стэн:Stan Зус:Soos Венди:Wendy Форд:Ford Билл:Bill'],
-  [/губка боб|spongebob/i, 'Боб:SpongeBob Патрик:Patrick Сквидвард:Squidward Крабс:Krabs Сэнди:Sandy Планктон:Plankton Гэри:Gary'],
-  [/время приключений|adventure time/i, 'Финн:Finn Джейк:Jake Бубльгум:Bubblegum Марселин:Marceline'],
-  [/смешарики/i, 'Крош Ёжик Бараш Нюша Лосяш Копатыч Совунья Пин Карыч'],
-  [/шрек|shrek/i, 'Шрек:Shrek Осёл:Donkey Фиона:Fiona Фаркуад:Farquaad'],
-];
-const castOf = s => s.split(' ').map(x => x.split(':'));
-
 function near(a, b) { // отличие не больше чем в одну букву
   if (a === b) return true;
   if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 1) return false;
@@ -138,19 +128,14 @@ function near(a, b) { // отличие не больше чем в одну б�
   return a.slice(i + 1) === b.slice(i + 1) || a.slice(i + 1) === b.slice(i) || a.slice(i) === b.slice(i + 1);
 }
 
-/** Кто может быть в этой серии: по названию файла, а если оно молчит — по самим репликам */
-export function findCast(title, lines) {
-  const ru = lines.filter(l => /[а-яё]/i.test(l.text)).length > lines.length / 2, pick = c => (ru ? c[0] : c[1] || c[0]);
-  let show = SHOWS.find(([re]) => re.test(title));
-  if (!show) {
-    const said = new Map();
-    for (const l of lines) for (const m of l.text.matchAll(/[\p{Lu}][\p{Ll}]+/gu)) said.set(m[0].toLowerCase(), (said.get(m[0].toLowerCase()) || 0) + 1);
-    // Двух первых, самых узнаваемых героев хватает, если каждого назвали хотя бы трижды.
-    show = SHOWS.find(([, c]) => castOf(c).slice(0, 2).every(x => (said.get(pick(x).toLowerCase()) || 0) >= 3));
-  }
-  if (show) return { known: true, names: castOf(show[1]).map(pick) };
-  const names = [...title.matchAll(/[\p{Lu}][\p{Ll}]+/gu)].map(m => m[0]).filter(w => COMMON.has(w.toLowerCase()));
-  return { known: false, names };
+/** Кто может быть в этой серии: по названию файла, по ролям из Википедии, по самим репликам */
+export function findCast(title, lines, found = null) {
+  const ru = lines.filter(l => /[а-яё]/i.test(l.text)).length > lines.length / 2, said = new Map();
+  for (const l of lines) for (const m of l.text.matchAll(/[\p{Lu}][\p{Ll}]+/gu)) said.set(fold(m[0]), (said.get(fold(m[0])) || 0) + 1);
+  const roles = castFor(title, ru) || found || castByTalk(said, ru);
+  if (roles) return { known: true, roles, names: roles.map(r => r.name) };
+  const roles2 = [...title.replace(/[._]+/g, ' ').matchAll(/[\p{Lu}][\p{Ll}]+/gu)].map(m => m[0]).filter(isName).map(w => ({ name: w, alias: [w] }));
+  return { known: false, roles: roles2, names: roles2.map(r => r.name) };
 }
 
 /**
@@ -158,21 +143,16 @@ export function findCast(title, lines) {
  * → Map(номер голоса → имя). Один герой может получить два похожих голоса (шёпот, крик).
  * Голоса, в имени которых нет уверенности, в ответ не попадают.
  */
-export function guessNames(lines, who, title = '') {
-  // Слово с заглавной буквы не в начале предложения — имя собственное.
-  const proper = new Set(), lower = new Set(), count = new Map(), cast = findCast(title, lines);
-  for (const l of lines) {
-    for (const m of l.text.matchAll(new RegExp(`(?<=[^.!?…\\s—–-]\\s+)${W}`, 'gu'))) { const w = m[0].toLowerCase(); count.set(w, (count.get(w) || 0) + 1); }
-    for (const m of l.text.matchAll(/(?<![\p{L}])[\p{Ll}]{3,}/gu)) lower.add(m[0]);
-  }
-  for (const w of count.keys()) if (!lower.has(w)) proper.add(w);
-  for (const n of cast.names) proper.add(n.toLowerCase());
-
-  const inCast = n => cast.names.find(c => near(c.toLowerCase(), n.split(' ').pop().toLowerCase()));
+export function guessNames(lines, who, title = '', found = null) {
+  const cast = findCast(title, lines, found), known = new Map();
+  for (const c of cast.roles) for (const a of c.alias) for (const w of [a, ...a.split(' ')]) if (w.length > 2 && !known.has(fold(w)) && !new RegExp(`^(${TITLES})$`, 'iu').test(w)) known.set(fold(w), c.name);
+  // Точное совпадение или одна ослышка в длинном имени: «Тайлир» → «Тайлер Дёрден».
+  const role = w => { const f = fold(w); if (known.has(f)) return known.get(f); if (f.length < 5 || isName(f)) return null; for (const [a, n] of known) if (a.length > 4 && near(a, f)) return n; return null; };
+  const inCast = n => cast.names.includes(n) ? n : role(n.split(' ').pop());
   // «Степан» и «Дед Степан» — один человек, оставляем полную форму.
-  const full = new Map(), all = lines.map(l => mentions(l.text, proper));
+  const full = new Map(), all = lines.map(l => mentions(l.text, role));
   for (const m of all) for (const n of [...m.call, ...m.self]) { const last = n.split(' ').pop(); if (n.includes(' ') || !full.has(last)) full.set(last, n); }
-  const norm = n => inCast(n) || full.get(n.split(' ').pop()) || n;
+  const norm = n => role(n) || inCast(n) || full.get(n.split(' ').pop()) || n;
 
   const ev = new Map(); // голос|имя → { s: очки, at: реплики-доказательства, self }
   const add = (k, n, s, i) => {
@@ -216,8 +196,8 @@ export function guessNames(lines, who, title = '') {
   const out = new Map(), holder = new Map(), rank = [...ev.values()].sort((a, b) => b.s - a.s);
   for (const e of rank) {
     if (out.has(e.k)) continue;
-    const ours = !!inCast(e.n);
-    const enough = e.self || (ours ? e.s >= 1.5 || (cast.known && e.s >= 1) : e.at.size >= 2 && e.s >= (cast.known ? 4 : 2));
+    const ours = cast.names.includes(e.n);
+    const enough = e.self || (ours ? e.s >= 1.5 || (cast.known && e.s >= 1 && lines.length < 300) : e.at.size >= 2 && e.s >= (cast.known ? 4 : 2));
     if (!enough || (!e.self && e.s < 0.3 * (calls.get(e.n) || 0))) continue;
     if (holder.has(e.n)) { if (alike(e.k, holder.get(e.n)) >= 0.25) out.set(e.k, e.n); continue; }
     // Имя с тем же успехом подходит другому, непохожему голосу — значит, уверенности нет.
@@ -225,5 +205,9 @@ export function guessNames(lines, who, title = '') {
     if (rival && !e.self) continue;
     out.set(e.k, e.n); holder.set(e.n, e.k);
   }
+  // Рассказчика по имени не зовут. Им считаем безымянный голос, который говорит заметно больше остальных.
+  const tell = cast.roles.find(c => c.tell && !holder.has(c.name)), time = new Map(); let all2 = 0;
+  lines.forEach((l, i) => { if (who[i] >= 0) { time.set(who[i], (time.get(who[i]) || 0) + l.t1 - l.t0); all2 += l.t1 - l.t0; } });
+  if (tell) { const [a, b] = [...time].sort((x, y) => y[1] - x[1]).filter(x => !out.has(x[0])); if (a && a[1] > all2 * 0.2 && a[1] > (b?.[1] || 0) * 1.3 && lines.length > 60) out.set(a[0], tell.name); }
   return out;
 }

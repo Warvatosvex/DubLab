@@ -48,6 +48,8 @@ jobs:
         with: { node-version: 22 }
       - working-directory: desktop
         run: npm ci && npm run html
+      - working-directory: desktop
+        run: node check-net.mjs
       - uses: actions/upload-artifact@v4
         with: { name: DubLab-html, path: desktop/dist/DubLab.html }
 

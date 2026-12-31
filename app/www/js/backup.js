@@ -5,7 +5,7 @@ import * as M from './model.js';
 import { uid } from './util.js';
 import { writeZip, listZip, unzip } from './zip.js';
 
-const HEAVY = /\/(video\.mp4|source|scene-[^/]*|bg\.m4a|vocals\.m4a)$/, SKIP = /\/(parts|mix|send|share)\/|\.(tmp|new|part|lock|pcm)$|\/(project(\.bak)?|recording)\.json$|\/hear-/;
+const HEAVY = /\/(video\.mp4|source|scene[-.][^/]*|bg\.m4a|vocals\.m4a)$/, SKIP = /\/(parts|mix|send|share)\/|\.(tmp|new|part|lock|pcm)$|\/(project(\.bak)?|recording)\.json$|\/hear-/;
 const enc = new TextEncoder();
 
 export async function sizes(p) {
