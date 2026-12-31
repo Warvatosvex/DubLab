@@ -84,7 +84,7 @@ final class FileClient extends BridgeWebViewClient {
         @Override
         public long skip(long n) throws IOException {
             if (ahead > 0) {
-                long k = Math.min(n, ahead);
+                long k = Math.min(Math.min(n, ahead), 1 << 30);
                 ahead -= k;
                 return k;
             }

@@ -45,6 +45,7 @@ export const abs = p => `${root}/${p}`;
 
 export async function url(p, bust) {
   if (host) return host.files + encodeURI(p) + (bust ? `?v=${bust}` : '');
+  if (isNative && /\.mp4$|\/source$/.test(p) && Dub.bigUrl) { const big = (await Dub.bigUrl({ path: p }))?.url; if (big) return big; }
   if (isNative) return window.Capacitor.convertFileSrc(abs(p)) + (bust ? `?v=${bust}` : '');
   if (!blobUrls.has(p)) {
     const b = await idb('readonly', s => s.get(p));

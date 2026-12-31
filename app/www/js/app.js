@@ -58,7 +58,7 @@ async function saveSheet() {
 // ---------- место, где остановились ----------
 let ses = '', sesAt = 0;
 function saveSession(now) {
-  const s = p ? { id: p.id, screen: !$('#room').hidden ? 'room' : $('#booth').hidden ? 'editor' : 'booth', t: +engine.t.toFixed(2), sel, filter, mode: engine.mode, pps: +timeline.pps.toFixed(3), y: Math.round($('#work').scrollTop), ...(!$('#booth').hidden && { seg: booth.seg?.id, kind: booth.kind }) } : {}, j = JSON.stringify(s);
+  const s = p ? { id: p.id, screen: !$('#room').hidden ? 'room' : $('#booth').hidden ? 'editor' : 'booth', t: +engine.t.toFixed(2), sel, filter, mode: engine.mode, pps: +timeline.pps.toFixed(3), y: Math.round($('#work').scrollTop), top: list.anchor(), ...(!$('#booth').hidden && { seg: booth.seg?.id, kind: booth.kind }) } : {}, j = JSON.stringify(s);
   if (j === ses || (!now && Date.now() - sesAt < (engine.playing ? 3000 : 800))) return;
   ses = j; sesAt = Date.now(); P.write('session.json', j).catch(() => {});
 }
@@ -67,7 +67,7 @@ async function resume(q, s) {
   if (s.screen === 'room') { if (p.room) await openRoom(p); return; }
   if ($('#editor').hidden) return;
   if (p.characters.some(c => c.id === s.filter)) { filter = s.filter; render(); }
-  if (s.pps > 0) timeline.pps = s.pps; setMode(s.mode === 'dub' ? 'dub' : 'orig'); engine.seek(s.t || 0); $('#work').scrollTop = s.y || 0;
+  if (s.pps > 0) timeline.pps = s.pps; setMode(s.mode === 'dub' ? 'dub' : 'orig'); engine.seek(s.t || 0); $('#work').scrollTop = s.y || 0; if (s.top) list.toAnchor(s.top);
   const at = p.segs.find(x => x.id === (s.seg || s.sel)); if (at) select(at.id);
   if (s.screen === 'booth' && at) {
     const l = s.kind === 'mine' && p.room ? mineLines() : s.kind === 'cast' && p.setup ? p.segs.filter(x => x.dub && p.setup.ids.includes(x.ch)) : [at], i = l.indexOf(at);
@@ -269,6 +269,7 @@ $('#pcancel').onclick = () => confirmSheet('Отменить обработку?
 // ---------- редактор ----------
 /** Файл из другого места: копия проекта или пакет друга */
 async function openAny(tmp) {
+  closeSheet();
   const drop = () => P.remove(tmp).catch(() => {}); let b;
   try { b = await readBackup(tmp); } catch (e) { await drop(); throw e; }
   if (!b) return duo.accept(tmp);

@@ -18,7 +18,7 @@ try {
   const at = await w.innerText('.cnt'); say(`recorded, then ${at}`); if (process.env.SHOT) await w.screenshot({ path: process.env.SHOT + '1.png' });
   // Аварийное закрытие во время записи следующей реплики
   await w.click('.ctl .main'); await w.waitForFunction(() => /Говорите/.test(document.querySelector('#booth .state')?.textContent), null, { timeout: 20000 }); await w.waitForTimeout(1300);
-  app.process().kill('SIGKILL'); await new Promise(r => setTimeout(r, 1500)); [app, w] = await start();
+  process.kill(await app.evaluate(() => process.pid), 'SIGKILL'); await new Promise(r => setTimeout(r, 6000)); [app, w] = await start();
   await w.waitForSelector('text=Запись прервалась', { timeout: 60000 }); check(await w.innerText('.cnt') === at, 'открылась не та реплика'); say('after crash: ' + (await w.innerText('#sheet p')).slice(0, 120)); if (process.env.SHOT) await w.screenshot({ path: process.env.SHOT + '2.png' });
   await w.click('text=Взять то, что записалось'); await w.waitForTimeout(1500); const st = await w.innerText('#saved'); say('status: ' + st); check(/Озвучено 2 \//.test(st), 'записи не на месте'); if (process.env.SHOT) await w.screenshot({ path: process.env.SHOT + '3.png' });
   await w.evaluate(() => document.querySelector('#play').click()); await w.waitForTimeout(700); await w.click('#savebtn'); await w.click('text=/Копия с фильмом/'); await w.click('text=Сохранить на устройство', { timeout: 60000 }); await w.waitForSelector('text=Копия сохранена', { timeout: 60000 });

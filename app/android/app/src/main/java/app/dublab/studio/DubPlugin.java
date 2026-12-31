@@ -125,6 +125,16 @@ public class DubPlugin extends Plugin {
         });
     }
 
+    /** Адрес фильма тяжелее 2 ГБ для плеера. Без url в ответе — хватит обычного адреса. */
+    @PluginMethod
+    public void bigUrl(PluginCall call) {
+        async(call, () -> {
+            JSObject r = new JSObject();
+            if (resolve(call.getString("path")).length() > BigFiles.LIMIT) r.put("url", BigFiles.url(root(), call.getString("path")));
+            call.resolve(r);
+        });
+    }
+
     /** Все файлы папки с размерами, пути от корня */
     @PluginMethod
     public void list(PluginCall call) {

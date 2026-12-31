@@ -21,7 +21,7 @@ export class Booth {
   }
   close(quiet) {
     if (this.el.hidden) return;
-    if (this.r?.on) this.r.stop(); this.draft?.drop(); this.draft = null; this.trouble = null;
+    if (this.r?.on) this.r.stop(); this.draft?.drop(); this.draft = null; this.trouble = null; this.unsaved?.drop(); this.unsaved = null;
     this.token = null; this.state = 'closed'; this.e.silent = false; this.e.pause(); this.r?.close();
     this.el.hidden = true; P.keepAwake(false); if (!quiet) this.onClose(this.seg);
   }
@@ -29,7 +29,7 @@ export class Booth {
 
   /** Перейти к реплике. Запись сама не начинается: сначала можно прочитать и послушать. */
   go(i) {
-    this.token = null; this.trouble = null; if (this.state === 'rec') this.r.stop(); this.draft?.drop(); this.draft = null;
+    this.token = null; this.trouble = null; this.unsaved?.drop(); this.unsaved = null; if (this.state === 'rec') this.r.stop(); this.draft?.drop(); this.draft = null;
     this.i = clamp(i, 0, this.list.length - 1); const s = this.seg;
     this.state = s.take ? 'done' : 'idle'; this.e.silent = false; this.e.pause(); this.e.setMode('orig'); this.e.seek(s.t0 + 0.05);
     this.show();
@@ -85,8 +85,8 @@ export class Booth {
   async run() {
     const s = this.seg, my = this.token = {};
     this.e.pause(); this.hear = null; if (this.trouble) { this.trouble = null; this.state = s.take ? 'done' : 'idle'; this.show(); }
-    this.say('Проверяю микрофон');
-    try { await checkSpace(); await this.r.open(this.settings.denoise); } catch (e) { if (this.token === my) this.fail(e); return; }
+    this.say('Проверяю микрофон'); const old = this.unsaved; this.unsaved = null;
+    try { await old?.drop(); await checkSpace(); await this.r.open(this.settings.denoise); } catch (e) { if (this.token === my) this.fail(e); return; }
     if (this.token !== my || this.el.hidden) { if (this.el.hidden) this.r.close(); return; }
     this.state = 'lead'; this.buttons(); this.say('Приготовьтесь');
     this.e.setMode('orig'); this.e.silent = !this.settings.monitor;
@@ -153,7 +153,7 @@ export class Booth {
       await this.onTake(s, await saveTake(p, pcm, rate, this.t0 - s.t0 - (this.settings.latency || 0) / 1000));
       draft?.drop();
     };
-    try { await (this.job = save()); } catch (e) { return this.seg === s && this.fail(e, async () => { this.state = 'saving'; this.say('Сохраняю'); this.show(); try { await save(); this.after(s, pcm); } catch (x) { this.fail(x, this.again); } }); }
+    try { await (this.job = save()); } catch (e) { this.unsaved = draft; return this.seg === s && this.fail(e, async () => { this.state = 'saving'; this.say('Сохраняю'); this.show(); try { await save(); this.after(s, pcm); } catch (x) { this.fail(x, this.again); } }); }
     this.after(s, pcm);
   }
   after(s, pcm) {

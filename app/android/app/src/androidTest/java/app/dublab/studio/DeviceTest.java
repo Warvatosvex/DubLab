@@ -130,6 +130,9 @@ public class DeviceTest {
             js(a, "window.__r = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { const d = r.body.getReader(), x = await d.read(); d.cancel(); window.__r = r.status + ' ' + new TextDecoder().decode(x.value.slice(0, 8)) + ' ' + r.headers.get('content-range'); }).catch(e => { window.__r = String(e); })");
             until(a, "ответ", "window.__r", 60);
             say("ranges: " + probe(a, f, 100) + " | " + probe(a, f, 1_500_000_000L) + " | " + probe(a, f, 2_200_000_000L) + " | small " + probe(a, sample("small.mp4"), 1000));
+            say("webview beyond 2 GB: " + js(a, "window.__r"));
+            js(a, "window.__r = null; fetch('" + BigFiles.url(ctx.getFilesDir(), "huge.mp4") + "', {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { window.__r = r.status + ' ' + new TextDecoder().decode(await r.arrayBuffer()) + ' ' + r.headers.get('content-length') + ' /3000000000'; }).catch(e => { window.__r = String(e); })");
+            until(a, "ответ локального адреса", "window.__r", 30);
             String r = js(a, "window.__r");
             say("huge: " + r);
             assertTrue(r, r.contains("206 КОЗА") && r.contains("/3000000000"));
@@ -142,6 +145,36 @@ public class DeviceTest {
         js(a, "window.__p = null; fetch(Capacitor.convertFileSrc('" + f.getPath() + "'), {headers: {Range: 'bytes=" + at + "-" + (at + 7) + "'}}).then(async r => { window.__p = r.status + ' ' + (await r.arrayBuffer()).byteLength; }).catch(e => { window.__p = String(e); })");
         until(a, "проба", "window.__p", 30);
         return at + " -> " + js(a, "window.__p");
+    }
+
+    /** Плеер перематывает фильм, у которого данные лежат дальше 2 ГБ. */
+    @Test
+    public void playsBeyondTwoGigabytes() throws Exception {
+        File dir = new File(ctx.getFilesDir(), "big"), one = sample("big/one.mp4"), big = new File(dir, "big.mp4");
+        // Настоящий фильм такого веса на эмуляторе не собрать: между оглавлением и данными ставим
+        // пустой блок на 2,3 ГБ и сдвигаем на него адреса кадров (таблицы stco).
+        byte[] src = Files.readAllBytes(one.toPath());
+        long hole = 2_300_000_000L;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(src);
+        int head = b.getInt(0) + b.getInt(b.getInt(0));
+        for (int i = 0; i < head - 12; i++) if (b.getInt(i) == 0x7374636f) {
+            for (int k = 0, n = b.getInt(i + 8); k < n; k++) b.putInt(i + 12 + k * 4, (int) (b.getInt(i + 12 + k * 4) + hole));
+        }
+        try (java.io.RandomAccessFile w = new java.io.RandomAccessFile(big, "rw")) {
+            w.write(src, 0, head);
+            w.writeInt((int) hole);
+            w.write("free".getBytes(StandardCharsets.US_ASCII));
+            w.seek(head + hole);
+            w.write(src, head, src.length - head);
+        }
+        try (ActivityScenario<MainActivity> a = ActivityScenario.launch(MainActivity.class)) {
+            until(a, "страница", "window.dublabImport", 60);
+            js(a, "window.__v = null; { const v = document.createElement('video'); v.muted = true; v.onerror = () => { window.__v = 'error ' + v.error.message; }; v.onloadedmetadata = () => { v.currentTime = 60; }; v.onseeked = () => { window.__v = 'ok ' + v.currentTime + ' of ' + v.duration + ' ready ' + v.readyState; }; v.src = '" + BigFiles.url(ctx.getFilesDir(), "big/big.mp4") + "'; }");
+            until(a, "перемотка", "window.__v", 60);
+            say("player beyond 2 GB: " + js(a, "window.__v"));
+        } finally {
+            Exporter.wipe(dir);
+        }
     }
 
     /** Трёхчасовой фильм: открыть, прокрутить, собрать свёрнутым приложением. */
@@ -255,7 +288,7 @@ public class DeviceTest {
             js(a, "document.querySelector('#duo').click(); document.querySelector('#sheet .card .main').click()");
             until(a, "код комнаты", "document.querySelector('.big')", 20);
             // Друг — вторая сторона в той же странице, но связь идёт через настоящие релеи.
-            js(a, "window.G = { hello: null, n: 0 }; (async () => { const L = await import('/js/link.js'); const l = G.l = new L.Link({ role: 'guest', code: L.cleanCode(document.querySelector('.big').textContent), keys: await L.newKeys(), info: () => ({ nick: 'Олег' }), onPeer: () => { G.met = true; }, onMessage: (m, b) => { if (m.t === 'hello') G.hello = m; if (m.t === 'data') { G.n += b.length; G.size = m.size; } } }); G.beat = setInterval(() => l.send({ t: 'hello', nick: 'Олег', rows: 1 }, null, true), 2000); })().catch(e => { G.err = String(e); })");
+            js(a, "window.G = { hello: null, n: 0 }; (async () => { const L = await import('https://localhost/js/link.js'); const l = G.l = new L.Link({ role: 'guest', code: L.cleanCode(document.querySelector('.big').textContent), keys: await L.newKeys(), info: () => ({ nick: 'Олег' }), onPeer: () => { G.met = true; }, onMessage: (m, b) => { if (m.t === 'hello') G.hello = m; if (m.t === 'data') { G.n += b.length; G.size = m.size; } } }); G.beat = setInterval(() => l.send({ t: 'hello', nick: 'Олег', rows: 1 }, null, true), 2000); })().catch(e => { G.err = String(e); })");
             try {
                 until(a, "друг вошёл", "G.met && document.querySelector('.turn.my')", 90);
             } finally {

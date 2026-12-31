@@ -51,7 +51,7 @@ export async function peaksFrom(path, out, duration = 0, onProgress) {
 
 /** Кадр для списка проектов: отдельный невидимый плеер, чтобы не трогать основной */
 export async function thumbOf(src, id, t) {
-  const video = document.createElement('video'); video.muted = true; video.preload = 'auto'; video.src = src;
+  const video = document.createElement('video'); video.muted = true; video.preload = 'auto'; if (src.startsWith('http://127')) video.crossOrigin = 'anonymous'; video.src = src;
   try {
     await new Promise((ok, no) => { video.onseeked = ok; video.onerror = no; video.onloadedmetadata = () => { video.currentTime = t; }; setTimeout(no, 15000); });
     const c = document.createElement('canvas'); c.width = 288; c.height = 162;

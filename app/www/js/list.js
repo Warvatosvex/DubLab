@@ -49,6 +49,9 @@ export class VirtualList {
     if (el) { el.remove(); this.els.delete(x.id); }
     this.layout(); this.draw();
   }
+  /** Какая строка вверху экрана: высоты строк уточняются на ходу, поэтому место помним по реплике, а не в пикселях */
+  anchor() { const y = this.scroller.scrollTop - this.box.offsetTop; if (y < 0 || !this.items.length) return null; const i = Math.min(this.index(y), this.items.length - 1); return [this.items[i].id, Math.round(y - this.tops[i])]; }
+  toAnchor([id, d]) { const i = this.at.get(id); if (i != null) for (let k = 0; k < 2; k++) { this.scroller.scrollTop = this.box.offsetTop + this.tops[i] + d; this.draw(); } }
   show(id) {
     const i = this.at.get(id); if (i == null) return;
     const v = this.scroller.clientHeight;
